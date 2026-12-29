@@ -6,6 +6,9 @@ import * as Schema from "effect/Schema";
 
 export const CopilotSettings = makeProviderSettingsSchema(
   {
+    daemonPort: Schema.optionalKey(
+      Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })),
+    ).pipe(Schema.annotateKey({ providerSettingsForm: { hidden: true } })),
     enabled: Schema.Boolean.pipe(
       Schema.withDecodingDefault(Effect.succeed(false)),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),

@@ -82,6 +82,7 @@ import {
   copilotCall,
   copilotRetryReason,
   CopilotSdk,
+  type CopilotClientInput,
   CopilotSdkError,
   errorText,
   isCopilotSdkError,
@@ -622,6 +623,7 @@ const MODEL_OUTPUT_EVENTS: ReadonlySet<CopilotEvent["type"]> = new Set(
 export interface CopilotAdapterOptions {
   readonly instanceId: ProviderInstanceId;
   readonly binaryPath: string;
+  readonly daemon?: CopilotClientInput["daemon"];
   readonly environment: NodeJS.ProcessEnv;
   /** The last catalog Copilot listed, which holds each model's context sizes. */
   readonly getModels?: () => ReadonlyArray<CopilotModel>;
@@ -660,6 +662,15 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
       const runPromise = Effect.runPromiseWith(yield* Effect.context());
       const createdAt = yield* DateTime.now;
       const cwd = input.runtimePolicy.cwd ?? process.cwd();
+      if (options.daemon && Object.keys(input.runtimePolicy.environment ?? {}).length > 0) {
+        return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+          driver: COPILOT_PROVIDER,
+          providerSessionId: input.providerSessionId,
+          cause: new Error(
+            "Copilot daemon sessions cannot apply RCode workspace environment variables.",
+          ),
+        });
+      }
       const environment: NodeJS.ProcessEnv = {
         ...McpProviderSession.withAgentDeviceEnvironment(
           options.environment,
@@ -670,7 +681,13 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         T3CODE_THREAD_ID: input.threadId,
       };
       const client = yield* sdk
-        .open({ binaryPath: options.binaryPath, environment, cwd, threadId: input.threadId })
+        .open({
+          binaryPath: options.binaryPath,
+          daemon: options.daemon,
+          environment,
+          cwd,
+          threadId: input.threadId,
+        })
         .pipe(
           Effect.provideService(AgentScope, agentScope),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -2295,6 +2312,11 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         selection: ModelSelection,
         policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
       ) {
+        if (options.daemon && Object.keys(policy.environment ?? {}).length > 0) {
+          return yield* protocolError(
+            "Copilot daemon sessions cannot apply RCode workspace environment variables.",
+          );
+        }
         state.policy = policy;
         const threadCwd = policy.cwd ?? cwd;
         const mcp = yield* McpProviderSession.withCommandsOnFirstUse(
@@ -2345,13 +2367,48 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             Effect.ignore({ log: true }),
           );
         }
-        if (state.created) yield* awaitClosedElsewhere(state);
+        const daemonBinding = state.providerThread.nativeMetadata?.daemonBinding;
+        if (state.created && daemonBinding === undefined) {
+          yield* awaitClosedElsewhere(state);
+        }
         const sessionKey = Symbol(state.nativeId);
         // A resumed session starts its last agent's servers at once, before its trust can be read.
         const withheld = config.trusted
           ? []
           : yield* copilotCall("agents.discover", () => client.projectAgentServers(config.cwd));
         const models = yield* readModels;
+        if (daemonBinding !== undefined) {
+          const original = yield* copilotCall("session.getMetadata", () =>
+            client.getSessionMetadata(state.nativeId),
+          );
+          const cwd = original?.context?.workingDirectory;
+          if (
+            !state.created ||
+            original?.isRemote === true ||
+            original?.sessionId !== state.nativeId ||
+            cwd === undefined ||
+            (yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => null))) !==
+              daemonBinding.cwd
+          ) {
+            return yield* protocolError(
+              "The original Copilot session or working directory is no longer available.",
+            );
+          }
+          const inUse = yield* copilotCall("sessions.checkInUse", () =>
+            client.isOpenElsewhere(state.nativeId),
+          );
+          if (
+            inUse ||
+            (yield* copilotCall("sessions.open.attach", () => client.isResident(state.nativeId)))
+          ) {
+            return yield* new ProviderAdapter.ProviderAdapterThreadInUseError({
+              driver: COPILOT_PROVIDER,
+              providerThreadId: state.providerThread.id,
+              detail: SESSION_OPEN_ELSEWHERE,
+              cause: new Error(SESSION_OPEN_ELSEWHERE),
+            });
+          }
+        }
         // A replacement session can still be empty after an earlier run in the app thread.
         const neverRan =
           state.needsSave ||
@@ -2381,7 +2438,11 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                 }),
               ).pipe(
                 Effect.catchIf(
-                  (error) => error.reason === "session_missing" && neverRan,
+                  (error) =>
+                    error.reason === "session_missing" &&
+                    neverRan &&
+                    daemonBinding === undefined &&
+                    input.requireExistingSession !== true,
                   () => {
                     state.needsSave = true;
                     return create;
@@ -2397,6 +2458,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           ),
           Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))),
         );
+        if (daemonBinding !== undefined && session.sessionId !== state.nativeId) {
+          yield* copilotCall("disconnect", () => session.disconnect()).pipe(Effect.ignore);
+          return yield* protocolError("Copilot returned a different native session ID.");
+        }
         state.rules = config.user.rules;
         const agent = state.created ? null : undefined;
         state.created = true;

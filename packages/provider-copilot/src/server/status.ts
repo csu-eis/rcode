@@ -33,6 +33,7 @@ import {
   COPILOT_PROVIDER,
   copilotCall,
   CopilotSdk,
+  type CopilotClientInput,
   CopilotSdkError,
   type CopilotAgent,
   type CopilotAutoTier,
@@ -207,6 +208,7 @@ export const checkCopilotProvider = Effect.fn("checkCopilotProvider")(function* 
   environment: NodeJS.ProcessEnv,
   cwd: string,
   compatibility: ProviderCompatibilityLookup,
+  daemon?: CopilotClientInput["daemon"],
 ) {
   if (!settings.enabled) return { provider: yield* makePendingCopilotProvider(settings) };
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -229,6 +231,7 @@ export const checkCopilotProvider = Effect.fn("checkCopilotProvider")(function* 
   const result = yield* Effect.gen(function* () {
     const client = yield* sdk.open({
       binaryPath: settings.binaryPath,
+      daemon,
       environment: providerProbeEnvironment(environment),
       cwd,
     });
@@ -308,10 +311,12 @@ export const discoverCopilotWorkspace = Effect.fn("discoverCopilotWorkspace")(fu
   settings: CopilotSettings,
   environment: NodeJS.ProcessEnv,
   cwd: string,
+  daemon?: CopilotClientInput["daemon"],
 ) {
   const sdk = yield* CopilotSdk;
   const client = yield* sdk.open({
     binaryPath: settings.binaryPath,
+    daemon,
     environment: providerProbeEnvironment(environment),
     cwd,
   });

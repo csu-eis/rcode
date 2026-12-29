@@ -1042,7 +1042,9 @@ function ModelRail() {
             <Pressable
               key={key}
               accessibilityRole="tab"
-              accessibilityLabel={label}
+              accessibilityLabel={
+                model?.providerAccountName ? `${label}, ${model.providerAccountName}` : label
+              }
               accessibilityState={{ selected }}
               className={cn(
                 "size-[46px] items-center justify-center rounded-xl active:opacity-60 android:size-[48px]",
@@ -1207,6 +1209,11 @@ function ThreadSettingsMainContent(props: {
             {item.group?.providerLabel ??
               gt({ context: "section heading for favorite models" })`Favorites`}
           </Text>
+          {model?.providerAccountName && (
+            <Text className="shrink text-xs text-foreground-muted" numberOfLines={1}>
+              {model.providerAccountName}
+            </Text>
+          )}
         </View>
       );
     }

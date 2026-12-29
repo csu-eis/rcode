@@ -36,6 +36,7 @@ import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts"
 import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
+  codexDaemonSocket,
   codexDefaultReasoningEffortOverride,
   makeCodexPluginSkillsReady,
   resolveCodexAppServerArgs,
@@ -2457,6 +2458,22 @@ export const openCodexAppServerClient: (
   const agentScope = yield* AgentScope;
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const scope = yield* Scope.Scope;
+  const protocolLogger = makeCodexAppServerProtocolLogger({
+    nativeEventLogger,
+    providerSessionId: input.providerSessionId,
+  });
+  const clientOptions: CodexClient.CodexAppServerClientOptions =
+    protocolLogger === undefined
+      ? {}
+      : { logIncoming: true, logOutgoing: true, logger: protocolLogger };
+  if (input.settings.daemonSocketPath) {
+    const socket = yield* codexDaemonSocket(input.settings.daemonSocketPath);
+    const context = yield* Layer.build(CodexClient.layerWebSocket(socket, clientOptions));
+    yield* Effect.acquireRelease(Effect.sync(portDiscovery.trackAgent), (release) =>
+      Effect.sync(release),
+    );
+    return yield* Effect.service(CodexClient.CodexAppServerClient).pipe(Effect.provide(context));
+  }
   const environment = {
     ...codexAppServerEnvironment(input.environment),
     ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
@@ -2493,18 +2510,6 @@ export const openCodexAppServerClient: (
   yield* Effect.acquireRelease(Effect.sync(portDiscovery.trackAgent), (release) =>
     Effect.sync(release),
   );
-  const protocolLogger = makeCodexAppServerProtocolLogger({
-    nativeEventLogger,
-    providerSessionId: input.providerSessionId,
-  });
-  const clientOptions: CodexClient.CodexAppServerClientOptions =
-    protocolLogger === undefined
-      ? {}
-      : {
-          logIncoming: true,
-          logOutgoing: true,
-          logger: protocolLogger,
-        };
   const context = yield* Layer.build(CodexClient.layerChildProcess(handle, clientOptions));
   const client = {
     ...(yield* Effect.service(CodexClient.CodexAppServerClient).pipe(Effect.provide(context))),
@@ -2558,17 +2563,18 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
   const serverConfig = yield* ServerConfig;
   const homeLayout = yield* resolveCodexHomeLayout(config);
 
-  yield* materializeCodexShadowHome(homeLayout).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ProviderAdapterDriverCreateError({
-          driver: CODEX_DRIVER_KIND,
-          instanceId,
-          detail: "Failed to materialize the Codex shadow home.",
-          cause,
-        }),
-    ),
-  );
+  if (!config.daemonSocketPath)
+    yield* materializeCodexShadowHome(homeLayout).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderAdapterDriverCreateError({
+            driver: CODEX_DRIVER_KIND,
+            instanceId,
+            detail: "Failed to materialize the Codex shadow home.",
+            cause,
+          }),
+      ),
+    );
 
   const settings = {
     ...config,
@@ -2660,7 +2666,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     instanceId: adapterOptions.instanceId,
     driver: CODEX_PROVIDER,
     checksVersionAtHandshake: adapterOptions.compatibility !== undefined,
-    requiresInstallationWhileRunning: true,
+    requiresInstallationWhileRunning: !adapterOptions.settings.daemonSocketPath,
     viewedIdlePolicy: adapterOptions.viewedIdlePolicy ?? codexViewedIdlePolicy,
     getCapabilities: Effect.fn("CodexAdapter.getCapabilities")(function () {
       return Effect.succeed(CodexProviderCapabilities);
@@ -10349,6 +10355,53 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             function* (threadInput) {
               yield* rejectIfRetired;
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
+              const daemonBinding = threadInput.providerThread.nativeMetadata?.daemonBinding;
+              if (daemonBinding !== undefined) {
+                const { thread } = yield* ensureInitialized.pipe(
+                  Effect.andThen(
+                    client.request("thread/read", {
+                      threadId: nativeThreadId,
+                      includeTurns: false,
+                    }),
+                  ),
+                  withAppServerDeadline("thread/read"),
+                );
+                if (
+                  thread.status.type !== "notLoaded" &&
+                  (!loadedConfig.has(nativeThreadId) || threadClosings.has(nativeThreadId))
+                ) {
+                  return yield* new ProviderAdapter.ProviderAdapterThreadInUseError({
+                    driver: CODEX_PROVIDER,
+                    providerThreadId: threadInput.providerThread.id,
+                    detail: CODEX_THREAD_IN_USE_MESSAGE,
+                    cause: new Error(CODEX_THREAD_IN_USE_MESSAGE),
+                  });
+                }
+                const cwd = yield* fileSystem
+                  .realPath(thread.cwd)
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (cwd !== daemonBinding.cwd) {
+                  return yield* toProtocolError("The original Codex working directory changed.");
+                }
+                if (thread.status.type === "notLoaded") {
+                  const { goal } = yield* client
+                    .request("thread/goal/get", {
+                      threadId: nativeThreadId,
+                    })
+                    .pipe(
+                      withAppServerDeadline("thread/goal/get"),
+                      Effect.catchIf(isCodexGoalsUnsupportedError, () =>
+                        Effect.succeed({ goal: null }),
+                      ),
+                    );
+                  // Codex can start an active goal on resume before accepting a new prompt.
+                  if (goal?.status === "active") {
+                    return yield* toProtocolError(
+                      "Pause the active goal in the original Codex client before continuing here.",
+                    );
+                  }
+                }
+              }
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
               const mcpServerNames = yield* readMcpServerNames(threadInput.runtimePolicy?.cwd);
@@ -10408,6 +10461,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 Effect.andThen(appThreadId == null ? resume : reportingResume(appThreadId, resume)),
                 withAppServerDeadline("thread/resume"),
                 Effect.flatMap(decodeCodexResumeMetadata),
+                Effect.filterOrFail(
+                  (response) =>
+                    daemonBinding === undefined || response.thread.id === nativeThreadId,
+                  () => toProtocolError("Codex returned a different native session ID."),
+                ),
                 // Stay registered: a lost or undecodable response may still have resumed the thread.
                 Effect.onError(() =>
                   Effect.suspend(() => {
@@ -10439,19 +10497,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             (effect, threadInput) =>
               effect.pipe(
                 Effect.mapError((cause) =>
-                  isCodexActiveWriterError(cause)
-                    ? new ProviderAdapter.ProviderAdapterThreadInUseError({
-                        driver: CODEX_PROVIDER,
-                        providerThreadId: threadInput.providerThread.id,
-                        detail: CODEX_THREAD_IN_USE_MESSAGE,
-                        cause,
-                      })
-                    : new ProviderAdapter.ProviderAdapterResumeThreadError({
-                        driver: CODEX_PROVIDER,
-                        providerSessionId: input.providerSessionId,
-                        providerThreadId: threadInput.providerThread.id,
-                        cause,
-                      }),
+                  cause._tag === "ProviderAdapterThreadInUseError"
+                    ? cause
+                    : isCodexActiveWriterError(cause)
+                      ? new ProviderAdapter.ProviderAdapterThreadInUseError({
+                          driver: CODEX_PROVIDER,
+                          providerThreadId: threadInput.providerThread.id,
+                          detail: CODEX_THREAD_IN_USE_MESSAGE,
+                          cause,
+                        })
+                      : new ProviderAdapter.ProviderAdapterResumeThreadError({
+                          driver: CODEX_PROVIDER,
+                          providerSessionId: input.providerSessionId,
+                          providerThreadId: threadInput.providerThread.id,
+                          cause,
+                        }),
                 ),
               ),
           ),

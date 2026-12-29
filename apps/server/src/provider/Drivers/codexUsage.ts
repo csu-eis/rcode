@@ -568,7 +568,7 @@ export const codexUsageReader: ProviderUsageReader<
     config,
     environment,
   }) {
-    if (config === undefined) return [];
+    if (config === undefined || config.daemonSocketPath !== undefined) return [];
     const path = yield* Path.Path;
     const environmentHome = environment.CODEX_HOME?.trim();
     const layout = yield* resolveCodexHomeLayout(

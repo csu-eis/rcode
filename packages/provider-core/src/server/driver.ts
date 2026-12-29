@@ -1,5 +1,6 @@
 // Context tags are runtime singletons; drivers need multiple instances.
 import type {
+  AcpRegistrySession,
   AcpRegistryListSessionsResult,
   AcpRegistryListProvidersResult,
   AcpRegistryOperationError,
@@ -27,6 +28,34 @@ import type { ProviderDriverError } from "./errors.ts";
 import type { ManagedServerProvider } from "./snapshot.ts";
 import type { ProviderTextGeneration } from "./textGeneration.ts";
 import type { ProviderUsageReader } from "./usage.ts";
+
+export type NativeDaemonSession = Omit<
+  AcpRegistrySession,
+  "importedThreadId" | "nativeHistoryPending"
+> & { readonly model?: string };
+
+export interface NativeDaemonSessionMessage {
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly createdAt: string;
+}
+
+export interface NativeDaemonSessions {
+  readonly list: (input: {
+    readonly root: string;
+    readonly cwds: ReadonlyArray<string>;
+    readonly cursor?: string;
+  }) => Effect.Effect<
+    { readonly sessions: ReadonlyArray<NativeDaemonSession>; readonly nextCursor: string | null },
+    AcpRegistryOperationError
+  >;
+  readonly get: (
+    sessionId: string,
+  ) => Effect.Effect<NativeDaemonSession | null, AcpRegistryOperationError>;
+  readonly readHistory: (
+    sessionId: string,
+  ) => Effect.Effect<ReadonlyArray<NativeDaemonSessionMessage>, AcpRegistryOperationError>;
+}
 
 export interface ProviderDriverMetadata {
   readonly displayName: string;
@@ -84,6 +113,8 @@ export interface ProviderInstance {
   /** Its text generation can investigate a checkout read-only, which review guides need. */
   readonly investigatesCheckout?: boolean;
   readonly auth?: ProviderAuthController;
+  /** These operations must not activate a session, attach a turn or start the daemon. */
+  readonly nativeDaemonSessions?: NativeDaemonSessions;
   /** When the login's allowance is narrower than the session credential binding. */
   readonly usageLimitKey?: string;
   readonly acpSessionManagement?: {

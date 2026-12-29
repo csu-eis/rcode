@@ -13,7 +13,11 @@ import {
   formatProviderUpdateRequiredNotice,
   providerUpdateChannelLags,
 } from "@t3tools/client-runtime/providerUpdateRequiredModels";
-import { groupModelsBySubProvider } from "@t3tools/client-runtime/providerSubProviders";
+import {
+  groupModelsBySubProvider,
+  isModelBackendAvailable,
+} from "@t3tools/client-runtime/providerSubProviders";
+import { resolveProviderInstanceAccountName } from "@t3tools/client-runtime/state/provider-instance-display";
 import { useNavigate } from "@tanstack/react-router";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import {
@@ -75,7 +79,6 @@ import {
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 import { providerModelKey, sortProviderModelItems } from "@t3tools/client-runtime/model-ordering";
-import { hasRuntimeModelCatalog } from "../../providerModels";
 
 type ModelPickerItem = {
   slug: string;
@@ -112,22 +115,12 @@ export function resolveModelPickerSelectedModel(input: {
   return input.options.find((option) => option.slug === input.model);
 }
 
-function shouldIncludeModelPickerOption(input: {
-  readonly entry: ProviderInstanceEntry;
-  readonly option: ModelEsque;
-  readonly activeInstanceId: ProviderInstanceId;
-  readonly activeModel: string;
-}): boolean {
-  if (input.entry.driverKind === "antigravity" && input.option.slug === ANTIGRAVITY_DEFAULT_MODEL) {
-    return false;
-  }
-  if (isProviderInstancePickerReady(input.entry)) return true;
+function shouldIncludeModelPickerOption(entry: ProviderInstanceEntry, option: ModelEsque): boolean {
   return (
-    input.entry.enabled &&
-    hasRuntimeModelCatalog(input.entry.driverKind) &&
-    input.entry.instanceId === input.activeInstanceId &&
-    input.option.slug === input.activeModel &&
-    input.option.isUnavailable === true
+    !option.isUnavailable &&
+    !(entry.driverKind === "antigravity" && option.slug === ANTIGRAVITY_DEFAULT_MODEL) &&
+    isProviderInstancePickerReady(entry) &&
+    isModelBackendAvailable(entry.snapshot.subProviders, option.subProvider)
   );
 }
 
@@ -181,6 +174,7 @@ const ROW_UNITS = 8;
 const SUB_PROVIDER_ROW_UNITS = 11;
 const ROW_SEPARATOR_UNITS = 0.5;
 const LIST_CHROME_UNITS = 15.5;
+const PROVIDER_HEADER_UNITS = 6;
 
 function ModelListSeparator() {
   return <div className="h-0.5" />;
@@ -428,17 +422,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const selectedModelKeySet = new Set(
     selectedModelKeys ?? (activeModelKey ? [activeModelKey] : []),
   );
-  const activeInstanceHasSelectableUnavailableModel =
-    activeEntry !== undefined &&
-    (modelOptionsByInstance.get(props.activeInstanceId) ?? []).some((option) =>
-      shouldIncludeModelPickerOption({
-        entry: activeEntry,
-        option,
-        activeInstanceId: props.activeInstanceId,
-        activeModel: activeModelSlug,
-      }),
-    ) &&
-    !isProviderInstancePickerReady(activeEntry);
   const activeInstanceNeedsSetup =
     onOpenProviderSetup !== undefined &&
     activeEntry !== undefined &&
@@ -448,11 +431,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     );
   const [selectedInstanceId, setSelectedInstanceId] = useState<ProviderInstanceId | "favorites">(
     () => {
-      if (
-        props.lockedProvider !== null ||
-        activeInstanceHasSelectableUnavailableModel ||
-        activeInstanceNeedsSetup
-      ) {
+      if (props.lockedProvider !== null || activeInstanceNeedsSetup) {
         return props.activeInstanceId;
       }
       const hasPickableFavorite = favorites.some((favorite) => {
@@ -461,13 +440,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           entry !== undefined &&
           (modelOptionsByInstance.get(favorite.provider) ?? []).some(
             (option) =>
-              option.slug === favorite.model &&
-              shouldIncludeModelPickerOption({
-                entry,
-                option,
-                activeInstanceId: props.activeInstanceId,
-                activeModel: activeModelSlug,
-              }),
+              option.slug === favorite.model && shouldIncludeModelPickerOption(entry, option),
           )
         );
       });
@@ -552,7 +525,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     if (!entry) {
       return null;
     }
-    const resolvedModel = resolveSelectableModel(entry.driverKind, modelSlug, options);
+    const resolvedModel = resolveSelectableModel(
+      entry.driverKind,
+      modelSlug,
+      options.filter((option) => shouldIncludeModelPickerOption(entry, option)),
+    );
     if (!resolvedModel) return null;
     if (additive && onToggleModel) {
       onToggleModel(instanceId, resolvedModel);
@@ -572,6 +549,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const canOpenProviderSetup = onOpenProviderSetup !== undefined;
 
   const entryByInstanceId = new Map(instanceEntries.map((entry) => [entry.instanceId, entry]));
+  const selectedProvider =
+    selectedInstanceId === "favorites" ? undefined : entryByInstanceId.get(selectedInstanceId);
+  const accountName =
+    selectedProvider &&
+    resolveProviderInstanceAccountName(selectedProvider.snapshot, selectedProvider.displayName);
   const matchesLockedProvider = (
     entry: Pick<ProviderInstanceEntry, "driverKind" | "continuationGroupKey">,
   ): boolean => {
@@ -583,9 +565,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
 
   const selectableUnavailableInstanceIds = (() => {
     const instanceIds = new Set<ProviderInstanceId>();
-    if (activeInstanceHasSelectableUnavailableModel) {
-      instanceIds.add(props.activeInstanceId);
-    }
     if (canOpenProviderSetup) {
       for (const entry of instanceEntries) {
         if (
@@ -608,15 +587,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       }
       for (const model of models) {
         const key = modelPickerModelKey(instanceId, model.slug);
-        if (
-          seenKeys.has(key) ||
-          !shouldIncludeModelPickerOption({
-            entry,
-            option: model,
-            activeInstanceId: props.activeInstanceId,
-            activeModel: activeModelSlug,
-          })
-        ) {
+        if (seenKeys.has(key) || !shouldIncludeModelPickerOption(entry, model)) {
           continue;
         }
         seenKeys.add(key);
@@ -628,7 +599,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           ...(model.badge ? { badge: model.badge } : {}),
           ...(model.isLegacy ? { isLegacy: true } : {}),
           ...(model.notice ? { notice: model.notice } : {}),
-          ...(model.isUnavailable ? { isUnavailable: true } : {}),
           instanceId,
           driverKind: entry.driverKind,
           instanceDisplayName: entry.displayName,
@@ -1000,7 +970,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             : isSearching
               ? { height: searchHeight }
               : {
-                  minHeight: `min(calc(var(--spacing) * ${tallestTabUnits + LIST_CHROME_UNITS} + 1px), calc(var(--spacing) * 86.5))`,
+                  minHeight: `min(calc(var(--spacing) * ${tallestTabUnits + LIST_CHROME_UNITS + PROVIDER_HEADER_UNITS} + 1px), calc(var(--spacing) * 86.5))`,
                 }
         }
         data-model-picker-content="true"
@@ -1169,6 +1139,19 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               onMouseDown={(e) => e.stopPropagation()}
               onTouchStart={(e) => e.stopPropagation()}
             />
+
+            {!isSearching && selectedProvider && (
+              <div className="flex h-6 shrink-0 items-center gap-2 px-3 text-xs">
+                <span dir="auto" className="truncate font-medium">
+                  {selectedProvider.displayName}
+                </span>
+                {accountName && (
+                  <span dir="auto" className="min-w-0 truncate text-muted-foreground">
+                    {accountName}
+                  </span>
+                )}
+              </div>
+            )}
 
             <ModelPickerList
               listRef={modelListRef}

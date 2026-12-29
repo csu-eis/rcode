@@ -1,9 +1,12 @@
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
 import {
   createProviderInstanceBadgeResolver,
+  isProviderSnapshotPickerReady,
   type ProviderInstanceBadge,
+  resolveProviderInstanceAccountName,
   resolveProviderInstanceDisplayName,
 } from "@t3tools/client-runtime/state/provider-instance-display";
+import { isModelBackendAvailable } from "@t3tools/client-runtime/providerSubProviders";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import type { ModelCapabilities, ProviderOptionSelection } from "@t3tools/contracts/model";
@@ -20,6 +23,7 @@ export type ModelOption = {
   readonly shortName: string;
   readonly providerKey: string;
   readonly providerLabel: string;
+  readonly providerAccountName?: string;
   readonly providerIconUrl: string | null;
   readonly providerBadge: ProviderInstanceBadge | undefined;
   readonly driver: string;
@@ -76,7 +80,7 @@ export function findModelOption(
 /**
  * The models a thread may switch to, as apps/mobile's buildModelOptions lists them: providers the
  * policy allows, enabled for the project, installed and signed in; hidden models left out unless
- * selected; each provider's saved order. The current selection is always listed.
+ * selected and available; each provider's saved order.
  */
 export function buildModelOptions(
   config: ServerConfig | null,
@@ -131,6 +135,7 @@ function computeModelOptions(
       ? resolveReportedProviderEnabled(config.settings, projectId, provider)
       : provider.enabled) &&
     provider.installed &&
+    isProviderSnapshotPickerReady(provider) &&
     provider.auth.status !== "unauthenticated" &&
     !(provider.driver === "antigravity" && provider.availability === "unavailable");
 
@@ -142,6 +147,7 @@ function computeModelOptions(
       driver: provider.driver,
       displayName: provider.displayName,
     });
+    const providerAccountName = resolveProviderInstanceAccountName(provider, providerLabel);
     const providerBadge = providerBadgeFor(provider.instanceId);
     const preferences = config?.settings?.providerModelPreferences?.[provider.instanceId];
     const hidden = new Set(preferences?.hiddenModels ?? []);
@@ -151,7 +157,9 @@ function computeModelOptions(
         ? findSelectedModel(provider, current.model)?.slug
         : undefined;
     const models = provider.models.filter(
-      (model) => model.isCustom || !hidden.has(model.slug) || model.slug === selectedSlug,
+      (model) =>
+        isModelBackendAvailable(provider.subProviders, model.subProvider) &&
+        (model.isCustom || !hidden.has(model.slug) || model.slug === selectedSlug),
     );
     if (order.size > 0) {
       models.sort((a, b) => (order.get(a.slug) ?? Infinity) - (order.get(b.slug) ?? Infinity));
@@ -168,6 +176,7 @@ function computeModelOptions(
           ) ?? model.name,
         providerKey: provider.instanceId,
         providerLabel,
+        ...(providerAccountName ? { providerAccountName } : {}),
         providerIconUrl: provider.iconUrl ?? null,
         providerBadge,
         driver: provider.driver,

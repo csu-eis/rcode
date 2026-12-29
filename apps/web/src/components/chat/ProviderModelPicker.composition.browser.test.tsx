@@ -13,7 +13,13 @@ import { ProviderModelPicker } from "./ProviderModelPicker";
 
 const instanceId = ProviderInstanceId.make("codex");
 
-function Picker({ keybindings = [] }: { keybindings?: ResolvedKeybindingsConfig }) {
+function Picker({
+  keybindings = [],
+  email,
+}: {
+  keybindings?: ResolvedKeybindingsConfig;
+  email?: string;
+}) {
   const [model, setModel] = useState("original");
   return (
     <>
@@ -31,7 +37,7 @@ function Picker({ keybindings = [] }: { keybindings?: ResolvedKeybindingsConfig 
             installed: true,
             version: null,
             status: "ready",
-            auth: { status: "authenticated" },
+            auth: { status: "authenticated", ...(email ? { email } : {}) },
             checkedAt: "2026-01-01T00:00:00.000Z",
             models: [],
             slashCommands: [],
@@ -56,6 +62,13 @@ function Picker({ keybindings = [] }: { keybindings?: ResolvedKeybindingsConfig 
     </>
   );
 }
+
+it("shows the account of the selected provider without exposing the email domain", async () => {
+  await using screen = await render(<Picker email="work-agent@example.com" />);
+  await screen.getByRole("button", { name: "Fallback model: Original model" }).click();
+  await expect.element(page.getByText("work-agent@\u2026", { exact: true })).toBeVisible();
+  expect(document.body.textContent).not.toContain("example.com");
+});
 
 it("keeps composition keys out of model selection and dismissal", async () => {
   await using screen = await render(<Picker />);

@@ -1692,7 +1692,9 @@ const make = Effect.gen(function* () {
       }
 
       const workspaceStrategy: ThreadLaunchWorkspaceStrategy =
-        input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
+        input.workspaceStrategy.type === "root" &&
+        input.importedNativeThread?.metadata?.daemonBinding === undefined &&
+        Option.isNone(launchReceipt)
           ? Option.match(
               yield* managedFolders
                 .folderForThread({

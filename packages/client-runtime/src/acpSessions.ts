@@ -41,14 +41,16 @@ export const needsAcpSessionImport = (
 
 /** What a list row says about a session. */
 export function acpSessionText(
-  { sessionId, title, updatedAt }: AcpRegistrySession,
+  { sessionId, title, updatedAt, cwd }: AcpRegistrySession,
   resolve: M = mSource,
+  showCwd = false,
 ): { readonly name: string; readonly line: string } {
   return {
     name: title?.trim() || resolve(msg("Untitled session")),
-    line:
-      (updatedAt === null ? "" : formatRelativeTimeSentence(updatedAt, updatedAgo, resolve)) ||
-      sessionId,
+    line: showCwd
+      ? cwd
+      : (updatedAt === null ? "" : formatRelativeTimeSentence(updatedAt, updatedAgo, resolve)) ||
+        sessionId,
   };
 }
 

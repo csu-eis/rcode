@@ -36,6 +36,8 @@ import type {
   ServerProviderSkill,
 } from "@t3tools/contracts/server";
 import { type CodexSettings, ServerSettingsError } from "@t3tools/contracts/settings";
+import * as NodeWS from "@effect/platform-node/NodeWS";
+import * as Socket from "effect/socket/Socket";
 
 import { codexModelFamily, createModelCapabilities } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -713,8 +715,37 @@ const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
   };
 });
 
+export const codexDaemonSocket = Effect.fn("CodexProvider.daemonSocket")(function* (
+  socketPath: string,
+) {
+  const path = expandHomePath(socketPath, yield* HostProcess.HomeDirectory);
+  return yield* Socket.fromWebSocket(
+    Effect.acquireRelease(
+      Effect.try({
+        try: () => {
+          if (!path.startsWith("/") || /[:?#%]/.test(path)) {
+            throw new Error("Codex daemon requires an absolute Unix socket path.");
+          }
+          return new NodeWS.WebSocket(`ws+unix://${path}:/`, {
+            followRedirects: false,
+            perMessageDeflate: false,
+            maxPayload: 32 * 1024 * 1024,
+          });
+        },
+        catch: (cause) =>
+          new Socket.SocketError({
+            reason: new Socket.SocketOpenError({ kind: "Unknown", cause }),
+          }),
+      }),
+      (ws) => Effect.sync(() => ws.close()),
+    ),
+    { disableReconnects: true, openTimeout: "5 seconds" },
+  );
+});
+
 export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(function* (input: {
   readonly binaryPath: string;
+  readonly daemonSocketPath?: string | undefined;
   readonly homePath?: string | undefined;
   readonly launchArgs?: string | undefined;
   readonly cwd: string;
@@ -725,32 +756,39 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
     try: () => import("effect-codex-app-server/client"),
     catch: (cause) => new CodexErrors.CodexAppServerSpawnError({ cause }),
   });
-  const environment = yield* codexProcessEnvironment(input);
-  const spawnCommand = yield* resolveSpawnCommand(
-    input.binaryPath,
-    yield* resolveCodexAppServerArgs(input),
-    { env: environment, extendEnv: true },
-  );
-  const child = yield* spawner
-    .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        cwd: input.cwd,
-        env: environment,
-        extendEnv: true,
-        forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
-        shell: spawnCommand.shell,
-      }),
-    )
-    .pipe(
-      Effect.mapError(
-        (cause) =>
-          new CodexErrors.CodexAppServerSpawnError({
-            command: `${input.binaryPath} app-server`,
-            cause,
-          }),
-      ),
-    );
-  const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
+  const opened = yield* input.daemonSocketPath
+    ? codexDaemonSocket(input.daemonSocketPath).pipe(
+        Effect.map((socket) => ({ layer: CodexClient.layerWebSocket(socket), pid: undefined })),
+      )
+    : Effect.gen(function* () {
+        const environment = yield* codexProcessEnvironment(input);
+        const spawnCommand = yield* resolveSpawnCommand(
+          input.binaryPath,
+          yield* resolveCodexAppServerArgs(input),
+          { env: environment, extendEnv: true },
+        );
+        const child = yield* spawner
+          .spawn(
+            ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+              cwd: input.cwd,
+              env: environment,
+              extendEnv: true,
+              forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
+              shell: spawnCommand.shell,
+            }),
+          )
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new CodexErrors.CodexAppServerSpawnError({
+                  command: `${input.binaryPath} app-server`,
+                  cause,
+                }),
+            ),
+          );
+        return { layer: CodexClient.layerChildProcess(child), pid: child.pid };
+      });
+  const clientContext = yield* Layer.build(opened.layer);
   const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
   );
@@ -764,7 +802,7 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
       ),
       Effect.map((response) => parseCodexSkillsListResponse(response, cwd)),
     );
-  return { client, initialize, pid: child.pid, listSkills };
+  return { client, initialize, pid: opened.pid, listSkills };
 });
 
 // Codex runs git (ssh for ssh URLs) for plugin marketplaces at launch and exits without waiting
@@ -819,6 +857,7 @@ export const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvide
   function* (input: {
     readonly probeTimeoutMs: number;
     readonly binaryPath: string;
+    readonly daemonSocketPath?: string | undefined;
     readonly homePath?: string;
     readonly launchArgs?: string;
     readonly cwd: string;
@@ -989,6 +1028,7 @@ export const resolveCodexAppServerArgs = Effect.fn("resolveCodexAppServerArgs")(
 
 export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(function* (input: {
   readonly binaryPath: string;
+  readonly daemonSocketPath?: string | undefined;
   readonly homePath?: string;
   readonly launchArgs?: string;
   readonly cwd: string;
@@ -1010,6 +1050,7 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
   const helpers = yield* RcMap.make({
     lookup: (launch: {
       readonly binaryPath: string;
+      readonly daemonSocketPath?: string | undefined;
       readonly homePath?: string | undefined;
       readonly launchArgs?: string | undefined;
       readonly environment: NodeJS.ProcessEnv;
@@ -1023,6 +1064,7 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
   const withClient = Effect.fn("CodexAppServerHelper.withClient")(function* <A, E>(
     input: {
       readonly binaryPath: string;
+      readonly daemonSocketPath?: string | undefined;
       readonly homePath?: string | undefined;
       readonly launchArgs?: string | undefined;
       readonly environment?: NodeJS.ProcessEnv | undefined;
@@ -1033,6 +1075,7 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
   ) {
     const launch = {
       binaryPath: input.binaryPath,
+      daemonSocketPath: input.daemonSocketPath,
       ...(input.homePath !== undefined ? { homePath: input.homePath } : {}),
       ...(input.launchArgs !== undefined ? { launchArgs: input.launchArgs } : {}),
       environment: providerProbeEnvironment(input.environment ?? process.env),
@@ -1060,6 +1103,7 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
   const helper = existingHelper ?? (yield* makeCodexAppServerHelper());
   return Effect.fn("CodexSkillsProbe.probe")(function* (input: {
     readonly binaryPath: string;
+    readonly daemonSocketPath?: string | undefined;
     readonly homePath?: string;
     readonly launchArgs?: string;
     readonly cwd: string;
@@ -1087,6 +1131,7 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
   const deadlineMs = startedAtMs + probeTimeoutMs - CODEX_DISCOVERY_MARGIN_MS;
   const launch = {
     binaryPath: input.codexSettings.binaryPath,
+    daemonSocketPath: input.codexSettings.daemonSocketPath,
     homePath: input.codexSettings.homePath,
     launchArgs: resolveCodexLaunchArgs(input.codexSettings.launchArgs, resolvedEnvironment),
     environment: resolvedEnvironment,
@@ -1281,6 +1326,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   probe: (input: {
     readonly probeTimeoutMs: number;
     readonly binaryPath: string;
+    readonly daemonSocketPath?: string | undefined;
     readonly homePath?: string;
     readonly launchArgs?: string;
     readonly cwd: string;
@@ -1328,6 +1374,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   const probeResult = yield* probe({
     probeTimeoutMs,
     binaryPath: codexSettings.binaryPath,
+    daemonSocketPath: codexSettings.daemonSocketPath,
     homePath: codexSettings.homePath,
     launchArgs: resolveCodexLaunchArgs(codexSettings.launchArgs, resolvedEnvironment),
     cwd: process.cwd(),
@@ -1345,14 +1392,15 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   if (Result.isFailure(probeResult)) {
     const error = probeResult.failure;
     const installed = !isCodexAppServerSpawnError(error);
-    const version = installed
-      ? yield* probeCodexCliVersion({
-          binaryPath: codexSettings.binaryPath,
-          homePath: codexSettings.homePath,
-          cwd: process.cwd(),
-          environment: resolvedEnvironment,
-        })
-      : null;
+    const version =
+      installed && !codexSettings.daemonSocketPath
+        ? yield* probeCodexCliVersion({
+            binaryPath: codexSettings.binaryPath,
+            homePath: codexSettings.homePath,
+            cwd: process.cwd(),
+            environment: resolvedEnvironment,
+          })
+        : null;
     return buildServerProvider({
       presentation: CODEX_PRESENTATION,
       enabled: codexSettings.enabled,
@@ -1365,12 +1413,14 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         version,
         status: "error",
         auth: { status: "unknown" },
-        message: installed
-          ? `Codex app-server provider probe failed: ${error.message}.`
-          : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Command.` +
-            (codexSettings.binaryPath === "codex"
-              ? " Installing ChatGPT or Codex desktop may not add codex to PATH."
-              : " Make sure the configured executable exists and can be run."),
+        message: codexSettings.daemonSocketPath
+          ? `Could not connect to the Codex daemon. Check that it is running and the control socket is accessible: ${error.message}`
+          : installed
+            ? `Codex app-server provider probe failed: ${error.message}.`
+            : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Command.` +
+              (codexSettings.binaryPath === "codex"
+                ? " Installing ChatGPT or Codex desktop may not add codex to PATH."
+                : " Make sure the configured executable exists and can be run."),
       },
     });
   }

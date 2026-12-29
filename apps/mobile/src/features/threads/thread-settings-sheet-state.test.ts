@@ -16,6 +16,7 @@ import {
   canCommitPendingModel,
   favoriteCatalogModels,
   pendingModelAfterPress,
+  searchCatalogModels,
 } from "./thread-settings-sheet-state";
 
 function modelOption(
@@ -75,14 +76,20 @@ afterEach(() => {
 });
 
 describe("thread settings sheet state", () => {
-  it("excludes a retired selection from the visible favorites", () => {
+  it("excludes missing and signed-out models from favorites and search", () => {
     const retired = { ...modelOption("old"), isRetired: true };
-    expect(
-      favoriteCatalogModels(
-        [{ providerKey: "codex", providerLabel: "Codex", models: [retired, modelOption("new")] }],
-        new Set([retired.key]),
-      ),
-    ).toEqual([]);
+    const unavailable = { ...modelOption("sample-unavailable"), isUnavailable: true };
+    const signedOut = {
+      ...modelOption("sample-sign-out"),
+      subtitle: "backend",
+      providerSubProviders: [{ name: "backend", unavailableReason: "Sign in again" }],
+    };
+    const active = modelOption("sample-active");
+    const models = [retired, unavailable, signedOut, active];
+    const groups = [{ providerKey: "codex", providerLabel: "Codex", models }];
+    const favoriteKeys = new Set(models.map(({ key }) => key));
+    expect(favoriteCatalogModels(groups, favoriteKeys)).toEqual([active]);
+    expect(searchCatalogModels(groups, "sample", favoriteKeys)).toEqual([active]);
   });
 
   it("restores remembered options when switching models", () => {

@@ -6,15 +6,19 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { ProviderContinuationRequests } from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 
+import { CopilotDriver } from "./driver.ts";
 import {
   COPILOT_TEST_LAYER,
   FakeCopilotRuntime,
@@ -138,6 +142,39 @@ describe("copilotEnvironmentProvider", () => {
 
 describe("CopilotAdapter", () => {
   it.layer(COPILOT_TEST_LAYER)((it) => {
+    it.effect("runs chat turns on the configured daemon without a local CLI", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tokenFile = yield* fs.makeTempFileScoped();
+        yield* fs.writeFileString(tokenFile, "test-token\n");
+        const runtime = new FakeCopilotRuntime();
+        const instance = yield* CopilotDriver.create({
+          instanceId: MODEL.instanceId,
+          displayName: undefined,
+          environment: [],
+          enabled: true,
+          config: { ...CopilotDriver.defaultConfig(), daemonPort: 43129 },
+        }).pipe(
+          Effect.provideService(HostProcess.Environment, {
+            RCODE_COPILOT_DAEMON_TOKEN_FILE_43129: tokenFile,
+          }),
+          Effect.provideService(CopilotSdk, {
+            open: ({ daemon }) =>
+              Effect.sync(() => {
+                assert.equal(daemon?.port, 43129);
+                assert.equal(daemon && Redacted.value(daemon.connectionToken), "test-token");
+                return runtime.client;
+              }),
+          }),
+        );
+        const harness = yield* AdapterHarness.open(instance.orchestrationAdapter, { cwd: CWD });
+        const thread = yield* harness.ensureThread();
+        const { terminal } = yield* thread.turn("Hello");
+        assert.equal(terminal.status, "completed");
+        assert.equal(runtime.sessions.length, 1);
+      }).pipe(Effect.provide(Layer.merge(ProviderLatestVersions.layer, FetchHttpClient.layer))),
+    );
+
     it.effect("starts a session for a thread record that has none and keeps the record", () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -150,6 +187,33 @@ describe("CopilotAdapter", () => {
           assert.isNotNull(adopted.currentProviderThread().nativeThreadRef);
         }),
       ),
+    );
+
+    it.effect(
+      "does not replace an imported daemon session that disappeared before the first turn",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { copilot, thread } = yield* open({});
+            const create = vi.spyOn(copilot.client, "createSession");
+            const resume = vi.spyOn(copilot.client, "resumeSession");
+            const reopened = yield* AdapterHarness.open(yield* makeFakeCopilotAdapter(copilot), {
+              cwd: CWD,
+              model: "auto",
+            });
+            const error = yield* Effect.flip(
+              reopened.ensureThread({
+                existingProviderThread: {
+                  ...thread.currentProviderThread(),
+                  nativeMetadata: { daemonBinding: { continuationKey: "test", cwd: CWD } },
+                },
+              }),
+            );
+            assert.equal(error._tag, "ProviderAdapterEnsureThreadError");
+            assert.isEmpty(create.mock.calls);
+            assert.isEmpty(resume.mock.calls);
+          }),
+        ),
     );
 
     it.effect("keeps sign-in guidance when a resumed Auto session rejects the model switch", () =>

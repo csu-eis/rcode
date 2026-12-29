@@ -434,7 +434,11 @@ function ProviderDetail(props: {
           <SettingsSection>
             <SettingsRow
               icon="bubble.left.and.bubble.right"
-              label={gt`Native sessions`}
+              label={
+                provider.nativeSessions.source === "daemon"
+                  ? gt`Choose a daemon session`
+                  : gt`Native sessions`
+              }
               onPress={() =>
                 pushSettingsPage(navigation, "SettingsProviderSessions", {
                   environmentId: environment.environmentId,

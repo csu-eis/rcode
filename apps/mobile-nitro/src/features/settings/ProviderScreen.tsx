@@ -389,7 +389,11 @@ function ProviderDetail(props: {
       <GroupedSection key="sessions">
         <GroupedRow
           icon="bubble.left.and.bubble.right"
-          title={m(msg("Native sessions"))}
+          title={
+            provider.nativeSessions.source === "daemon"
+              ? m(msg("Choose a daemon session"))
+              : m(msg("Native sessions"))
+          }
           chevron
           onPress={() =>
             navigation.push("ProviderSessions", {

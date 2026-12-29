@@ -26,6 +26,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type M, msg, T, useGT, useMessages } from "gt-react";
+import { useNavigate } from "@tanstack/react-router";
 
 import { ensureLocalApi } from "../../localApi";
 import { serverEnvironment } from "../../state/server";
@@ -123,6 +124,8 @@ function InstanceSessionManagement(
 ) {
   const m = useMessages();
   const gt = useGT();
+  const navigate = useNavigate();
+  const daemon = props.provider.nativeSessions?.source === "daemon";
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
   const canRead = useEnvironmentScope(props.environmentId, AuthOrchestrationReadScope);
   const { projectId } = props;
@@ -144,7 +147,7 @@ function InstanceSessionManagement(
           projectId,
         });
   const [list, setList] = useState(createList);
-  const { sessions, nextCursor, loading, importingId, deletingId } = useSyncExternalStore(
+  const { sessions, nextCursor, loaded, loading, importingId, deletingId } = useSyncExternalStore(
     list?.subscribe ?? NO_SUBSCRIPTION,
     list?.getState ?? NO_SESSIONS,
   );
@@ -201,22 +204,46 @@ function InstanceSessionManagement(
     const generation = projectGeneration.current;
     const result = await list?.load(listSessions, cursor);
     if (result && generation === projectGeneration.current) {
-      reportFailure(gt`Could not list ACP sessions`, result, m);
+      reportFailure(
+        daemon ? gt`Could not list native sessions` : gt`Could not list ACP sessions`,
+        result,
+        m,
+      );
     }
   };
 
+  const openThread = (threadId: NonNullable<AcpRegistrySession["importedThreadId"]>) =>
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: props.environmentId, threadId },
+    });
+
   const importNativeSession = async (session: AcpRegistrySession) => {
     const generation = projectGeneration.current;
+    if (daemon && !needsAcpSessionImport(session) && session.importedThreadId !== null) {
+      if (readEnvironmentScope(props.environmentId, AuthOrchestrationReadScope)) {
+        openThread(session.importedThreadId);
+      }
+      return;
+    }
     if (!readEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope)) return;
     const result = await list?.importSession(session, importSession);
     if (!result || generation !== projectGeneration.current) return;
     if (result._tag === "Success") {
+      if (daemon) {
+        openThread(result.value.threadId);
+        return;
+      }
       toastManager.add({
         type: "success",
         title: result.value.imported ? gt`ACP session imported` : gt`ACP session already imported`,
       });
     }
-    reportFailure(gt`Could not import ACP session`, result, m);
+    reportFailure(
+      daemon ? gt`Could not import native session` : gt`Could not import ACP session`,
+      result,
+      m,
+    );
   };
 
   const deleteNativeSession = async (session: AcpRegistrySession) => {
@@ -357,7 +384,7 @@ function InstanceSessionManagement(
   return (
     <div className="grid gap-3">
       <SettingsRow
-        title={gt`Native sessions`}
+        title={daemon ? gt`Choose a daemon session` : gt`Native sessions`}
         description={gt`Resume agent-owned conversations as T3 threads.`}
         status={
           canList && props.projects.length === 0
@@ -388,7 +415,7 @@ function InstanceSessionManagement(
                   }}
                 >
                   <SelectTrigger
-                    aria-label={gt`Project for ACP sessions`}
+                    aria-label={daemon ? gt`Project` : gt`Project for ACP sessions`}
                     className="w-40"
                     size="sm"
                   >
@@ -420,6 +447,9 @@ function InstanceSessionManagement(
           </div>
         }
       >
+        {daemon && loaded && !loading && sessions.length === 0 && nextCursor === null ? (
+          <p className="py-2 text-xs text-muted-foreground">{gt`No sessions in this project.`}</p>
+        ) : null}
         {canList && (sessions.length > 0 || nextCursor !== null) ? (
           <>
             {sessions.length > 0 ? (
@@ -436,6 +466,11 @@ function InstanceSessionManagement(
                       <code className="block truncate text-3xs text-muted-foreground">
                         {session.sessionId}
                       </code>
+                      {daemon ? (
+                        <code className="block break-all text-3xs text-muted-foreground">
+                          {session.cwd}
+                        </code>
+                      ) : null}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <Button
@@ -443,15 +478,16 @@ function InstanceSessionManagement(
                         size="xs"
                         variant="ghost-muted"
                         disabled={
-                          !canOperate ||
-                          !canImport ||
-                          !needsAcpSessionImport(session) ||
-                          importingId !== null
+                          needsAcpSessionImport(session)
+                            ? !canOperate || !canImport || importingId !== null
+                            : !daemon || !canRead
                         }
                         onClick={() => void importNativeSession(session)}
                       >
                         {!needsAcpSessionImport(session)
-                          ? gt`Imported`
+                          ? daemon
+                            ? gt({ context: "verb, opens a link" })`Open`
+                            : gt`Imported`
                           : importingId === session.sessionId
                             ? gt`Importing`
                             : gt({ context: "verb" })`Import`}

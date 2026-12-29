@@ -118,7 +118,9 @@ export const copilotUsageReader: ProviderUsageReader<CopilotSettings, Path.Path>
   provider: "githubCopilot",
   format,
   rateModel,
-  directories: Effect.fn("copilotUsageReader.directories")(function* ({ environment }) {
+  directories: Effect.fn("copilotUsageReader.directories")(function* ({ config, environment }) {
+    // The external runtime may use a different home and account than the RCode process.
+    if (config?.daemonPort !== undefined) return [];
     const path = yield* Path.Path;
     const home =
       ((yield* HostProcess.Platform) === "win32" ? environment.USERPROFILE : environment.HOME) ||

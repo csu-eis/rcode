@@ -9,10 +9,12 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as References from "effect/References";
 import * as Scope from "effect/Scope";
+import * as Socket from "effect/socket/Socket";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeWS from "@effect/platform-node/NodeWS";
 import { assert, expect, it } from "@effect/vitest";
 
 import * as CodexClient from "./client.ts";
@@ -24,6 +26,53 @@ const mockPeerPath = Effect.map(Effect.service(Path.Path), (path) =>
   path.join(import.meta.dirname, "../test/fixtures/codex-app-server-mock-peer.ts"),
 );
 const mockPeerArgs = (path: string) => [path];
+
+it.effect(
+  "sends one JSON-RPC message per WebSocket frame and fails pending calls on disconnect",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() => new NodeWS.WebSocketServer({ host: "127.0.0.1", port: 0 })),
+        (server) =>
+          Effect.callback<void>((resume) => {
+            server.close(() => resume(Effect.void));
+          }),
+      );
+      const port = yield* Effect.callback<number>((resume) => {
+        server.once("listening", () => {
+          const address = server.address();
+          if (address && typeof address !== "string") resume(Effect.succeed(address.port));
+        });
+      });
+      const first = yield* Deferred.make<{ text: string; binary: boolean }>();
+      server.once("connection", (peer) => {
+        peer.once("message", (message, binary) => {
+          const text = message.toString();
+          Deferred.doneUnsafe(first, Effect.succeed({ text, binary }));
+          peer.send(JSON.stringify({ id: JSON.parse(text).id, result: { ok: true } }, null, 2));
+          peer.once("message", () => peer.close());
+        });
+      });
+      const socket = yield* Socket.fromWebSocket(
+        Effect.acquireRelease(
+          Effect.sync(() => new NodeWS.WebSocket(`ws://127.0.0.1:${port}`)),
+          (socket) => Effect.sync(() => socket.close()),
+        ),
+        { disableReconnects: true },
+      );
+      yield* Effect.gen(function* () {
+        const client = yield* CodexClient.CodexAppServerClient;
+        assert.deepEqual(yield* client.raw.request("first", null), { ok: true });
+        const { text, binary } = yield* Deferred.await(first);
+        assert.isFalse(binary);
+        assert.isFalse(text.endsWith("\n"));
+        assert.equal(
+          (yield* Effect.flip(client.request("thread/list", {})))._tag,
+          "CodexAppServerTransportError",
+        );
+      }).pipe(Effect.provide(CodexClient.layerWebSocket(socket)));
+    }),
+);
 
 it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
   const makeHandle = (env?: Record<string, string>) =>

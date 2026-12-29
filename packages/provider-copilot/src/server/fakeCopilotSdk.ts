@@ -263,6 +263,15 @@ export class FakeCopilotRuntime {
       }
       return this.open(id, options, known.history);
     },
+    listSessions: async () => [],
+    getSessionMetadata: async () => undefined,
+    readPersistedEvents: async () => ({
+      events: [],
+      cursor: "",
+      hasMore: false,
+      cursorStatus: "ok",
+    }),
+    isResident: async () => false,
     isOpenElsewhere: async () => this.openElsewhere,
     forkSession: async (id, toEventId) => {
       const source = this.sessions.findLast((session) => session.sessionId === id);

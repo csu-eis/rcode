@@ -2,10 +2,14 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
+import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Socket from "effect/socket/Socket";
 
 import * as CodexRpc from "./_generated/meta.gen.ts";
 import * as CodexSchema from "./_generated/schema.gen.ts";
@@ -308,6 +312,48 @@ export const layerChildProcess = (
   options: CodexAppServerClientOptions = {},
 ): Layer.Layer<CodexAppServerClient> =>
   Layer.effect(CodexAppServerClient, makeChildProcessClient(handle, options));
+
+export const layerWebSocket = (
+  socket: Socket.Socket,
+  options: CodexAppServerClientOptions = {},
+): Layer.Layer<CodexAppServerClient> =>
+  Layer.effect(
+    CodexAppServerClient,
+    Effect.gen(function* () {
+      const writer = yield* socket.writer;
+      const decoder = new TextDecoder();
+      const encoder = new TextEncoder();
+      const ioError = (method: string, cause: Socket.SocketError) =>
+        PlatformError.systemError({ _tag: "Unknown", module: "Stdio", method, cause });
+      // The protocol engine consumes JSONL; app-server WebSockets carry one JSON value per message.
+      const stdin = Socket.toStream(socket).pipe(
+        Stream.map((message) => {
+          if (message.includes(10) || message.includes(13)) {
+            return encoder.encode(`${decoder.decode(message).replace(/[\r\n]/g, " ")}\n`);
+          }
+          const line = new Uint8Array(message.length + 1);
+          line.set(message);
+          line[message.length] = 10;
+          return line;
+        }),
+        Stream.mapError((cause) => ioError("read", cause)),
+      );
+      return yield* make(
+        Stdio.make({
+          args: Effect.succeed([]),
+          stdin,
+          stdout: () =>
+            Sink.forEach((chunk: string | Uint8Array) =>
+              writer
+                .write((typeof chunk === "string" ? chunk : decoder.decode(chunk)).trimEnd())
+                .pipe(Effect.mapError((cause) => ioError("write", cause))),
+            ),
+          stderr: () => Sink.drain,
+        }),
+        options,
+      );
+    }),
+  );
 
 const makeChildProcessClient = Effect.fn(
   "effect-codex-app-server/CodexAppServerClient.makeChildProcessClient",

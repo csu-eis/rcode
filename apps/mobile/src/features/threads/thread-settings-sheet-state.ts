@@ -1,4 +1,5 @@
 import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
+import { isModelBackendAvailable } from "@t3tools/client-runtime/providerSubProviders";
 import type { ModelOption, ProviderGroup } from "../../lib/modelOptions";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -8,7 +9,11 @@ export function modelFavoriteKey(provider: ProviderInstanceId, model: string): s
 }
 
 export function isCatalogModelVisible(model: ModelOption): boolean {
-  return !model.isRetired || model.isUnavailable === true;
+  return (
+    !model.isUnavailable &&
+    !model.isRetired &&
+    isModelBackendAvailable(model.providerSubProviders, model.subtitle)
+  );
 }
 
 export function searchCatalogModels(
@@ -39,15 +44,7 @@ export function favoriteCatalogModels(
     return [];
   }
   return providerGroups.flatMap((group) =>
-    group.models.filter(
-      (model) =>
-        favoriteKeys.has(model.key) &&
-        isCatalogModelVisible(model) &&
-        !group.subProviders?.some(
-          (subProvider) =>
-            subProvider.name === model.subtitle && subProvider.unavailableReason !== undefined,
-        ),
-    ),
+    group.models.filter((model) => favoriteKeys.has(model.key) && isCatalogModelVisible(model)),
   );
 }
 
@@ -70,7 +67,7 @@ export function canCommitPendingModel(
 ): boolean {
   return groups.some((group) =>
     group.models.some(
-      (model) => model.key === pending.key && !model.isUnavailable && !model.isHidden,
+      (model) => model.key === pending.key && isCatalogModelVisible(model) && !model.isHidden,
     ),
   );
 }

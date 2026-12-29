@@ -345,6 +345,7 @@ export const AcpRegistryOperationErrorReason = Schema.Literals([
   "session_delete_unsupported",
   "session_delete_failed",
   "session_list_unsupported",
+  "session_list_failed",
   "session_resume_unsupported",
   "providers_unsupported",
   "providers_list_failed",

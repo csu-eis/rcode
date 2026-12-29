@@ -32,6 +32,7 @@ import * as Stream from "effect/Stream";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ImportedHistory from "../orchestration-v2/importedHistory.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import type { NativeDaemonSessionMessage } from "@t3tools/provider-core/server/driver";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -589,6 +590,7 @@ const make = Effect.gen(function* () {
   const importNativeHistory = Effect.fn("importNativeHistoryV2")(function* (input: {
     readonly threadId: ThreadId;
     readonly workspaceRoot: string;
+    readonly messages?: ReadonlyArray<NativeDaemonSessionMessage>;
   }) {
     const pendingThread = Effect.map(
       orchestrator.getThreadRecords(input.threadId, ["providerThreads", "runs"]),
@@ -629,6 +631,9 @@ const make = Effect.gen(function* () {
       );
     const records = yield* pendingThread;
     if (records === null) return 0;
+    if (input.messages !== undefined) {
+      return yield* commit(input.messages.filter(({ text }) => text.trim() !== ""));
+    }
     const { thread, providerThreads } = records;
     const providerThread = providerThreads.find(
       (candidate) => candidate.appThreadId === input.threadId && candidate.nativeThreadRef !== null,

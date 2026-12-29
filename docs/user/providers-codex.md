@@ -1,5 +1,23 @@
 # Codex
 
+## Connect to an existing Codex daemon
+
+On the RCode server, verify the daemon is running with `codex app-server daemon version`.
+In the server's `userdata/settings.json`, add `"daemonSocketPath":
+"~/.codex/app-server-control/app-server-control.sock"` to the existing Codex instance's `config`
+under `providerInstances`. Use the socket path reported by your daemon if it differs. This
+requires a local Unix socket and cannot be combined with managed ChatGPT setup.
+
+RCode connects without starting a Codex process. The daemon supplies the account and startup
+configuration; manage sign-in and updates outside RCode. Remove `daemonSocketPath` to return to
+the usual CLI launch mode. Remote devices continue to connect to RCode, not to the socket.
+
+In **Settings → Providers → Codex → Choose a daemon session**, select the project and
+import a conversation from its root or a Git worktree. Opening it copies saved text without
+sending a prompt. Your next message continues the original thread. If Codex still has it
+loaded, close it in the original client and wait for the daemon to unload it before retrying.
+Closing a window does not always unload a thread immediately.
+
 T3 Code runs OpenAI's Codex CLI on your environment and uses the CLI's own sign-in.
 
 ## Set up Codex

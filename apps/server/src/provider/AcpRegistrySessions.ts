@@ -1,4 +1,5 @@
 import {
+  ACP_REGISTRY_LEGACY_SESSION_CURSOR_MAX_LENGTH,
   AcpRegistryOperationError,
   type AcpRegistryDeleteSessionInput,
   type AcpRegistryDeleteSessionResult,
@@ -14,10 +15,13 @@ import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/s
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -27,6 +31,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 
@@ -86,6 +91,14 @@ const make = Effect.gen(function* () {
   const agentSessionImporter = yield* AgentSessionImporter.AgentSessionImporter;
   const random = yield* SecureRandom.SecureRandom;
   const sql = yield* SqlClient.SqlClient;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const git = yield* GitVcsDriver.GitVcsDriver;
+
+  const realPath = (cwd: string) =>
+    path.isAbsolute(cwd)
+      ? fs.realPath(cwd).pipe(Effect.orElseSucceed(() => null))
+      : Effect.succeed(null);
 
   const findOwners = Effect.fn("AcpRegistrySessions.findOwners")(function* (input: {
     readonly driver: ProviderDriverKind;
@@ -179,7 +192,23 @@ const make = Effect.gen(function* () {
     input: AcpRegistryImportSessionInput,
   ) {
     const { workspaceRoot } = yield* project(input.projectId);
-    const { instance } = yield* sessionManager(input.instanceId);
+    const instance = yield* providerInstances.getInstance(input.instanceId);
+    if (
+      instance === undefined ||
+      (instance.acpSessionManagement === undefined && instance.nativeDaemonSessions === undefined)
+    ) {
+      return yield* new AcpRegistryOperationError({
+        reason: "session_resume_unsupported",
+        message: "This provider instance cannot resume native sessions.",
+      });
+    }
+    const daemon = instance.nativeDaemonSessions;
+    if (daemon !== undefined && !instance.enabled) {
+      return yield* new AcpRegistryOperationError({
+        reason: "session_resume_unsupported",
+        message: "This daemon provider is disabled.",
+      });
+    }
     const providerSnapshot = yield* instance.snapshot.getSnapshot;
     if (
       providerSnapshot.nativeSessions?.canLoad !== true &&
@@ -207,8 +236,20 @@ const make = Effect.gen(function* () {
           }),
       ),
     );
-    const copyHistory = (threadId: ThreadId) =>
-      agentSessionImporter.importNativeHistory({ threadId, workspaceRoot }).pipe(
+    const copyHistory = Effect.fn("AcpRegistrySessions.copyHistory")(function* (
+      threadId: ThreadId,
+    ) {
+      return yield* (
+        daemon === undefined
+          ? agentSessionImporter.importNativeHistory({ threadId, workspaceRoot })
+          : daemon
+              .readHistory(input.sessionId)
+              .pipe(
+                Effect.flatMap((messages) =>
+                  agentSessionImporter.importNativeHistory({ threadId, workspaceRoot, messages }),
+                ),
+              )
+      ).pipe(
         Effect.mapError(
           (cause) =>
             new AcpRegistryOperationError({
@@ -216,13 +257,34 @@ const make = Effect.gen(function* () {
               message:
                 cause._tag === "NativeHistoryUnsupportedError"
                   ? "This agent can resume the session but cannot load its history."
-                  : "Could not import the ACP session history.",
+                  : "Could not import the native session history.",
               threadId,
               cause,
             }),
         ),
         Effect.as({ threadId, imported: true } as const),
       );
+    });
+    const native = daemon === undefined ? null : yield* daemon.get(input.sessionId);
+    const nativeCwd = native === null ? null : yield* realPath(native.cwd);
+    const realRoot = daemon === undefined ? null : yield* realPath(workspaceRoot);
+    const isWorktree = nativeCwd !== null && nativeCwd !== realRoot;
+    if (
+      daemon !== undefined &&
+      (native === null ||
+        native.sessionId !== input.sessionId ||
+        nativeCwd === null ||
+        realRoot === null ||
+        (isWorktree &&
+          (yield* git
+            .findWorktreePath(workspaceRoot, nativeCwd)
+            .pipe(Effect.orElseSucceed(() => null))) === null))
+    ) {
+      return yield* new AcpRegistryOperationError({
+        reason: "session_import_failed",
+        message: "The daemon session is not in this project or one of its existing worktrees.",
+      });
+    }
     if (existing !== null) {
       // A derived ID alone does not verify the native session binding for a cross-project repair.
       if (owner === null && existing.projectId !== input.projectId)
@@ -231,7 +293,8 @@ const make = Effect.gen(function* () {
         historyOrigin: existing.historyOrigin,
         hasRun: existing.latestRunId !== null,
       });
-      if (!repairing) return { threadId, imported: false } as const;
+      if (!repairing || (daemon !== undefined && existing.projectId !== input.projectId))
+        return { threadId, imported: false } as const;
       return yield* copyHistory(threadId);
     }
 
@@ -239,20 +302,29 @@ const make = Effect.gen(function* () {
       (candidate) => candidate.instanceId === input.instanceId,
     );
     const model =
+      provider?.models.find(({ slug }) => slug === native?.model)?.slug ??
       provider?.models.find((candidate) => candidate.isDefault)?.slug ??
       provider?.models[0]?.slug ??
-      "default";
+      (daemon === undefined
+        ? "default"
+        : (DEFAULT_MODEL_BY_PROVIDER[instance.driverKind] ?? "default"));
+    const title = daemon === undefined ? input.title : native?.title;
+    const updatedAt = daemon === undefined ? input.updatedAt : native?.updatedAt;
     const commandId = CommandId.make(yield* random.uuidV4());
     const launched = yield* Effect.result(
       startup.enqueueCommand(
         threadLaunch.launch({
           commandId,
           projectId: input.projectId,
-          title: input.title ?? "Imported ACP session",
+          title:
+            title ?? (daemon === undefined ? "Imported ACP session" : "Imported native session"),
           modelSelection: { instanceId: input.instanceId, model },
           runtimeMode: "approval-required",
           interactionMode: "default",
-          workspaceStrategy: { type: "root" },
+          workspaceStrategy:
+            isWorktree && native !== null
+              ? { type: "existing_worktree", worktreePath: native.cwd }
+              : { type: "root" },
           importedNativeThread: {
             ref: {
               driver: instance.driverKind,
@@ -261,8 +333,16 @@ const make = Effect.gen(function* () {
             },
             metadata: {
               itemIdentityVersion: 2,
-              ...(input.title === undefined ? {} : { title: input.title }),
-              ...(input.updatedAt === undefined ? {} : { updatedAt: input.updatedAt }),
+              ...(title === undefined ? {} : { title }),
+              ...(updatedAt === undefined ? {} : { updatedAt }),
+              ...(nativeCwd === null
+                ? {}
+                : {
+                    daemonBinding: {
+                      continuationKey: instance.continuationIdentity.continuationKey,
+                      cwd: nativeCwd,
+                    },
+                  }),
             },
           },
           createdBy: "user",
@@ -296,19 +376,56 @@ const make = Effect.gen(function* () {
     input: AcpRegistryListSessionsInput,
   ) {
     const targetProject = yield* project(input.projectId);
-    const { instance, manager } = yield* sessionManager(input.instanceId);
+    const configuredInstance = yield* providerInstances.getInstance(input.instanceId);
+    const daemon = configuredInstance?.nativeDaemonSessions;
+    const acp = daemon === undefined ? yield* sessionManager(input.instanceId) : null;
+    const instance = acp?.instance ?? configuredInstance!;
     // Only a probed agent advertises listing, so a read never installs or first-starts one.
     const snapshot = yield* instance.snapshot.getSnapshot;
-    if (snapshot.nativeSessions?.canList !== true) {
+    if (snapshot.nativeSessions?.canList !== true || (daemon !== undefined && !instance.enabled)) {
       return yield* new AcpRegistryOperationError({
         reason: "session_list_unsupported",
-        message: "The ACP agent does not advertise session listing.",
+        message: "This provider does not advertise native session listing.",
       });
     }
-    const listed = yield* manager.listSessions({
-      cwd: targetProject.workspaceRoot,
-      ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
-    });
+    let listed: AcpRegistryListSessionsResult;
+    if (daemon === undefined) {
+      listed = yield* acp!.manager.listSessions({
+        cwd: targetProject.workspaceRoot,
+        ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+      });
+    } else {
+      const root = targetProject.workspaceRoot;
+      const worktrees = yield* git.listWorktreePaths(root).pipe(Effect.orElseSucceed(() => []));
+      const roots = [root, ...worktrees];
+      const canonical = yield* Effect.forEach(roots, realPath, { concurrency: 8 });
+      const allowed = new Set(
+        roots.flatMap((cwd, index) => {
+          const resolved = canonical[index];
+          return resolved == null ? [] : [path.normalize(cwd), path.normalize(resolved)];
+        }),
+      );
+      const { sessions, nextCursor } = yield* daemon.list({
+        root,
+        cwds: [...allowed],
+        ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+      });
+      listed = {
+        sessions: sessions.flatMap(({ model: _model, ...session }) =>
+          allowed.has(path.normalize(session.cwd)) ? [{ ...session, importedThreadId: null }] : [],
+        ),
+        nextCursor:
+          (nextCursor?.length ?? 0) <= ACP_REGISTRY_LEGACY_SESSION_CURSOR_MAX_LENGTH
+            ? nextCursor
+            : null,
+        ...((nextCursor?.length ?? 0) > ACP_REGISTRY_LEGACY_SESSION_CURSOR_MAX_LENGTH
+          ? { longNextCursor: nextCursor! }
+          : {}),
+        canLoad: snapshot.nativeSessions.canLoad,
+        canResume: snapshot.nativeSessions.canResume,
+        canDelete: false,
+      };
+    }
     if (listed.sessions.length === 0) return listed;
     const owners = yield* findOwners({
       driver: instance.driverKind,

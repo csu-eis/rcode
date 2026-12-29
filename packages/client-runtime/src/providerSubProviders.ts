@@ -1,5 +1,14 @@
 import type { ServerProviderSubProvider } from "@t3tools/contracts/server";
 
+export function isModelBackendAvailable(
+  subProviders: ReadonlyArray<ServerProviderSubProvider> | undefined,
+  modelBackend: string | undefined,
+): boolean {
+  return !subProviders?.some(
+    (backend) => backend.name === modelBackend && backend.unavailableReason !== undefined,
+  );
+}
+
 export interface SubProviderGroup<Model> {
   readonly subProvider: ServerProviderSubProvider;
   readonly models: ReadonlyArray<Model>;

@@ -13,6 +13,7 @@ const makeConfig = (hiddenModels: ReadonlyArray<string>) =>
         displayName: "Codex",
         enabled: true,
         installed: true,
+        status: "ready",
         auth: { status: "authenticated" },
         models: ["a", "b", "c"].map((slug) => ({ slug, name: slug, isCustom: false })),
       },
@@ -46,6 +47,25 @@ describe("buildModelOptions", () => {
     expect(keys(buildModelOptions(config, select("b"), null))).toEqual(["codex:a", "codex:b"]);
   });
 
+  it("does not repeat the account when the instance is already named for it", () => {
+    const config = makeConfig([]);
+    const provider = config.providers[0]!;
+    const named = {
+      ...config,
+      providers: [
+        {
+          ...provider,
+          displayName: "work",
+          auth: { status: "authenticated" as const, email: "Work" },
+        },
+      ],
+    };
+    expect(groupByProvider(buildModelOptions(named, null, null))[0]?.models[0]).toMatchObject({
+      providerLabel: "work",
+    });
+    expect(buildModelOptions(named, null, null)[0]?.providerAccountName).toBeUndefined();
+  });
+
   it("preserves official ACP provider icon URLs on options and groups", () => {
     const iconUrl = "https://cdn.agentclientprotocol.com/registry/v1/latest/devin.svg";
     const config = {
@@ -57,6 +77,7 @@ describe("buildModelOptions", () => {
           iconUrl,
           enabled: true,
           installed: true,
+          status: "ready",
           auth: { status: "authenticated" },
           models: [{ slug: "swe-2-flash", name: "SWE-2 Flash", isCustom: false }],
         },
@@ -66,6 +87,7 @@ describe("buildModelOptions", () => {
           displayName: "Codex",
           enabled: true,
           installed: true,
+          status: "ready",
           auth: { status: "authenticated" },
           models: [{ slug: "gpt", name: "GPT", isCustom: false }],
         },

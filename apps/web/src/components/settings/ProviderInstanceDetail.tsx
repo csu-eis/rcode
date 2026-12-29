@@ -743,7 +743,7 @@ export function ProviderInstanceDetail({
         />
       </SettingsSection>
 
-      {provider?.driver === "acpRegistry" ? (
+      {provider && (provider.driver === "acpRegistry" || provider.nativeSessions?.canList) ? (
         <AcpSessionManagementSection
           environmentId={environmentId}
           instanceId={instanceId}

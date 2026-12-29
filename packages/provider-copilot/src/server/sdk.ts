@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -355,6 +356,10 @@ export interface CopilotClientHandle {
     options: CopilotSessionOptions & { readonly sessionId: string },
   ) => Promise<CopilotSessionHandle>;
   readonly saveSession: (sessionId: string) => Promise<void>;
+  readonly listSessions: SdkClient["listSessions"];
+  readonly getSessionMetadata: SdkClient["getSessionMetadata"];
+  readonly readPersistedEvents: SdkRpc["sessions"]["readPersistedEvents"];
+  readonly isResident: (sessionId: string) => Promise<boolean>;
   readonly resumeSession: (
     sessionId: string,
     options: CopilotSessionOptions,
@@ -372,6 +377,9 @@ export interface CopilotClientHandle {
 
 export interface CopilotClientInput {
   readonly binaryPath: string;
+  readonly daemon?:
+    | { readonly port: number; readonly connectionToken: Redacted.Redacted<string> }
+    | undefined;
   readonly environment: NodeJS.ProcessEnv;
   readonly cwd: string;
   /** The thread whose session this is; probes and text generation have none. */
@@ -809,9 +817,11 @@ const installedVersion = (executable: string, input: CopilotClientInput) =>
     Effect.orElseSucceed(() => undefined),
   );
 
-const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientInput) {
+const makeSpawnedRuntime = Effect.fn("CopilotSdk.spawnedRuntime")(function* (
+  sdk: typeof CopilotSdkModule,
+  input: CopilotClientInput,
+) {
   const executable = yield* resolveCopilotExecutable(input.binaryPath, input.environment);
-  const sdk = yield* Effect.promise(() => import("@microsoft/copilot-sdk"));
   const agentScope = yield* AgentScope;
   const scope = yield* Scope.Scope;
   const { command, args, unit } = yield* agentScope.wrap({
@@ -827,33 +837,41 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
   const exited = yield* Deferred.make<void>();
   yield* Effect.forkIn(Deferred.await(exited), scope);
   const runSync = Effect.runSyncWith(yield* Effect.context<never>());
-  const client = yield* Effect.acquireRelease(
-    Effect.sync(
-      () =>
-        new sdk.CopilotClient({
-          mode: "coding-agent",
-          // Without an explicit transport the SDK loads a native runtime into this process.
-          runtime: sdk.RuntimeConnection.forSpawnedStdio({
-            path: command,
-            args: [...args],
-            workingDirectory: input.cwd,
-            env: runtimeEnvironment(input.environment),
-            onProcessSpawn: (child) => {
-              child.once("exit", (_code, signal) =>
-                Deferred.doneUnsafe(exited, stopper.stop(signal === "SIGKILL")),
-              );
-              if (child.pid === undefined) return;
-              runSync(
-                unit === undefined
-                  ? trackAgentProcess(agentScope, scope, child.pid, "copilot", input.threadId)
-                  : agentScope.hold(unit, child.pid),
-              );
-            },
-          }),
+  const runtime = sdk.RuntimeConnection.forSpawnedStdio({
+    path: command,
+    args: [...args],
+    workingDirectory: input.cwd,
+    env: runtimeEnvironment(input.environment),
+    onProcessSpawn: (child) => {
+      child.once("exit", (_code, signal) =>
+        Deferred.doneUnsafe(exited, stopper.stop(signal === "SIGKILL")),
+      );
+      if (child.pid === undefined) return;
+      runSync(
+        unit === undefined
+          ? trackAgentProcess(agentScope, scope, child.pid, "copilot", input.threadId)
+          : agentScope.hold(unit, child.pid),
+      );
+    },
+  });
+  return { runtime, executable, beginTeardown: stopper.beginTeardown };
+});
+
+const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientInput) {
+  const sdk = yield* Effect.promise(() => import("@microsoft/copilot-sdk"));
+  const connection = input.daemon
+    ? {
+        runtime: sdk.RuntimeConnection.forTcp("127.0.0.1", input.daemon.port, {
+          connectionToken: Redacted.value(input.daemon.connectionToken),
         }),
-    ),
+        executable: undefined,
+        beginTeardown: undefined,
+      }
+    : yield* makeSpawnedRuntime(sdk, input);
+  const client = yield* Effect.acquireRelease(
+    Effect.sync(() => new sdk.CopilotClient({ mode: "coding-agent", runtime: connection.runtime })),
     (client) =>
-      Effect.sync(stopper.beginTeardown).pipe(
+      Effect.sync(() => connection.beginTeardown?.()).pipe(
         Effect.andThen(Effect.promise(() => client.stop())),
         Effect.timeoutOrElse({
           duration: "5 seconds",
@@ -864,17 +882,27 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
   );
   yield* copilotCall("start", () => client.start()).pipe(
     Effect.catchIf(
-      (error) => error.reason === "unsupported_version",
-      ({ operation, reason, cause }) =>
-        installedVersion(executable, input).pipe(
-          Effect.flatMap((version) => new CopilotSdkError({ operation, reason, version, cause })),
-        ),
+      (error) => error.reason === "unsupported_version" && connection.executable !== undefined,
+      (error) =>
+        connection.executable === undefined
+          ? Effect.fail(error)
+          : installedVersion(connection.executable, input).pipe(
+              Effect.flatMap(
+                (version) =>
+                  new CopilotSdkError({
+                    operation: error.operation,
+                    reason: error.reason,
+                    cause: error.cause,
+                    version,
+                  }),
+              ),
+            ),
     ),
   );
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
   const endProcessTree: EndProcessTree | undefined =
-    (yield* HostProcess.Platform) === "win32"
+    !input.daemon && (yield* HostProcess.Platform) === "win32"
       ? (pid) =>
           spawner
             .exitCode(
@@ -988,7 +1016,7 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
   );
   const ownModels = async () => {
     const { models } = await savedProviders();
-    if (models.length === 0 || environmentProvider !== undefined) {
+    if (models.length === 0 || environmentProvider !== undefined || input.daemon) {
       return models.map((model) => savedModel(model, undefined));
     }
     const efforts = await runPromise(savedReasoningEfforts);
@@ -1075,6 +1103,12 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
     saveSession: async (sessionId) => {
       await client.rpc.sessions.save({ sessionId, force: true });
     },
+    listSessions: (filter) => client.listSessions(filter),
+    getSessionMetadata: (sessionId) => client.getSessionMetadata(sessionId),
+    readPersistedEvents: (request) => client.rpc.sessions.readPersistedEvents(request),
+    // The attach probe only finds resident sessions; unlike resume it never loads one from disk.
+    isResident: async (sessionId) =>
+      (await client.rpc.sessions.open({ kind: "attach", sessionId })).status !== "not_found",
     resumeSession: async (sessionId, options) =>
       sessionHandle(
         await openOnModel(
@@ -1111,7 +1145,7 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
 });
 
 export class CopilotSdk extends Context.Reference<{
-  /** Starts the CLI's headless runtime; it stops with the scope. */
+  /** Closing the scope stops only a runtime started by this client. */
   readonly open: (
     input: CopilotClientInput,
   ) => Effect.Effect<

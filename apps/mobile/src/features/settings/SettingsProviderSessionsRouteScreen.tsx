@@ -121,6 +121,7 @@ function SessionList(props: {
   readonly picker: ReactNode;
 }) {
   const { environmentId, provider, projectId } = props;
+  const daemon = provider.nativeSessions?.source === "daemon";
   const gt = useGT();
   const m = useMessages();
   const openDetail = useOpenWorkspaceDetail();
@@ -147,9 +148,14 @@ function SessionList(props: {
     });
   const importOne = async (session: AcpRegistrySession) => {
     const result = await list.importSession(session, importSession);
+    if (daemon && result?._tag === "Success") open(result.value.threadId);
     const reason = result === null ? null : acpSessionFailure(result, m);
     if (reason !== null) {
-      showReason(gt`Could not import ACP session`, reason, () => void importOne(session));
+      showReason(
+        daemon ? gt`Could not import native session` : gt`Could not import ACP session`,
+        reason,
+        () => void importOne(session),
+      );
     }
   };
   const deleteOne = (session: AcpRegistrySession) =>
@@ -172,7 +178,7 @@ function SessionList(props: {
         {problem === null ? null : (
           <ProblemRow
             key="problem"
-            title={gt`Could not list ACP sessions`}
+            title={daemon ? gt`Could not list native sessions` : gt`Could not list ACP sessions`}
             reason={problem}
             retry={() => load()}
           />
@@ -188,6 +194,7 @@ function SessionList(props: {
           <SessionRow
             key={session.sessionId}
             session={session}
+            showCwd={daemon}
             busy={importingId === session.sessionId || deletingId === session.sessionId}
             canImport={canOperate && canImportAcpSession(provider) && importingId === null}
             canDelete={
@@ -217,6 +224,7 @@ function SessionList(props: {
 
 function SessionRow(props: {
   readonly session: AcpRegistrySession;
+  readonly showCwd: boolean;
   readonly busy: boolean;
   readonly canImport: boolean;
   readonly canDelete: boolean;
@@ -227,7 +235,7 @@ function SessionRow(props: {
   const gt = useGT();
   const m = useMessages();
   const { session, busy } = props;
-  const { name, line } = acpSessionText(session, m);
+  const { name, line } = acpSessionText(session, m, props.showCwd);
   const threadId = session.importedThreadId;
   const needsImport = needsAcpSessionImport(session);
   const label = needsImport

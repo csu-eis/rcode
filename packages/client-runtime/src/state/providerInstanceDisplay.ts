@@ -28,6 +28,20 @@ export function resolveProviderInstanceDisplayName(
   return trimmedSnapshotName || kindLabel;
 }
 
+export function resolveProviderInstanceAccountName(
+  snapshot: Pick<ServerProvider, "auth">,
+  displayName: string,
+): string | undefined {
+  const identity =
+    snapshot.auth.status === "authenticated" ? snapshot.auth.email?.trim() : undefined;
+  if (!identity) return undefined;
+  const at = identity.lastIndexOf("@");
+  const accountName = at > 0 ? `${identity.slice(0, at)}@\u2026` : identity;
+  const label = displayName.trim().toLowerCase();
+  if (label === identity.toLowerCase() || label === accountName.toLowerCase()) return undefined;
+  return accountName;
+}
+
 // Stripping punctuation from "#️⃣ Work" leaves marks that cannot supply an initial.
 const hasVisibleGlyph = (text: string) => /[^\p{M}\u200d]/u.test(text);
 

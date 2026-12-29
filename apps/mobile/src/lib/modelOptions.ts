@@ -1,6 +1,8 @@
 import {
   createProviderInstanceBadgeResolver,
+  isProviderSnapshotPickerReady,
   type ProviderInstanceBadge,
+  resolveProviderInstanceAccountName,
   resolveProviderInstanceDisplayName,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 import { msg, type M, mSource } from "gt-react-native";
@@ -34,6 +36,7 @@ export type ModelOption = {
   readonly subtitle: string;
   readonly providerKey: string;
   readonly providerLabel: string;
+  readonly providerAccountName?: string;
   readonly providerDriver: string;
   readonly supportsAudioInput?: boolean;
   readonly supportedRuntimeModes?: ReadonlyArray<RuntimeMode>;
@@ -405,6 +408,7 @@ function computeModelOptions(
       !matchesLockedProvider(provider) ||
       isDriverDisallowed(config, provider.driver) ||
       !isProviderEnabledForProject(config, provider, projectId) ||
+      !isProviderSnapshotPickerReady(provider) ||
       !provider.installed ||
       provider.auth.status === "unauthenticated" ||
       (provider.driver === "antigravity" && provider.availability === "unavailable")
@@ -413,6 +417,7 @@ function computeModelOptions(
     }
 
     const providerLabel = resolveProviderInstanceDisplayName(provider);
+    const providerAccountName = resolveProviderInstanceAccountName(provider, providerLabel);
     const providerBadge = providerBadgeFor(provider.instanceId);
     const updateRequired = provider.updateRequiredModels?.length
       ? {
@@ -440,6 +445,7 @@ function computeModelOptions(
         subtitle: model.subProvider ?? "",
         providerKey: provider.instanceId,
         providerLabel,
+        ...(providerAccountName ? { providerAccountName } : {}),
         providerDriver: provider.driver,
         ...(model.supportsAudioInput ? { supportsAudioInput: true } : {}),
         providerBadge,

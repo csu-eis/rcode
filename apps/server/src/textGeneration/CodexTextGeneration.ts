@@ -1,3 +1,4 @@
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -23,7 +24,11 @@ import {
   codexMcpListLaunchArgs,
   resolveCodexLaunchArgs,
 } from "../provider/codexLaunchArgs.ts";
-import { codexAppServerEnvironment, probeCodexCliVersion } from "../provider/CodexProvider.ts";
+import {
+  codexAppServerEnvironment,
+  probeCodexCliVersion,
+  withCodexAppServerClient,
+} from "../provider/CodexProvider.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import {
   normalizeCliError,
@@ -67,6 +72,8 @@ const codexMcpServerOffFlags = (names: ReadonlyArray<string>) =>
       : ["--config", `mcp_servers.${name}.enabled=false`],
   );
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeJson = Schema.decodeUnknownEffect(Schema.Json);
+const isTextGenerationError = Schema.is(TextGenerationError);
 type CodexTextGenerationSnapshot = Pick<ServerProvider, "models" | "version" | "installedVersion">;
 // Codex's own snake_case feature names; Codex special-cases an ephemeral "thread_title".
 const CODEX_THREAD_SOURCE = {
@@ -259,6 +266,33 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     return servers.filter((server) => server.enabled).map((server) => server.name);
   });
 
+  const selectModel = Effect.fn("CodexTextGeneration.selectModel")(function* (
+    modelSelection: TextGenerationOperations.Request<Schema.Top>["modelSelection"],
+  ) {
+    const snapshot = yield* getSnapshot;
+    const requested = modelSelection.model;
+    const listed = snapshot.models.filter((candidate) => !candidate.isCustom);
+    const matched =
+      snapshot.models.find((candidate) => candidate.slug === requested)?.slug ??
+      readCustomModelEntries(codexConfig.customModels).find((entry) => entry.slug === requested)
+        ?.slug ??
+      listed.find((candidate) => codexModelFamily(candidate.slug) === codexModelFamily(requested))
+        ?.slug;
+    const model =
+      matched ??
+      listed.find((candidate) => candidate.isDefault)?.slug ??
+      listed.find((candidate) => !candidate.isLegacy)?.slug ??
+      listed[0]?.slug ??
+      requested;
+    const fellBack = matched === undefined && model !== requested;
+    const reasoningEffort =
+      (fellBack
+        ? undefined
+        : getModelSelectionStringOptionValue(modelSelection, "reasoningEffort")) ??
+      DEFAULT_TEXT_GENERATION_REASONING_EFFORT;
+    return { snapshot, model, reasoningEffort, fellBack };
+  });
+
   const runCodexJson = Effect.fn("runCodexJson")(function* <S extends Schema.Top>({
     operation,
     cwd,
@@ -273,6 +307,117 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     S["DecodingServices"]
   > {
     const imagePaths = yield* materializeImageAttachments(attachments);
+    if (codexConfig.daemonSocketPath) {
+      const selection = yield* selectModel(modelSelection);
+      const serviceTier = selection.fellBack
+        ? undefined
+        : getCodexServiceTierOptionValue(modelSelection);
+      const output = yield* Effect.gen(function* () {
+        const { client } = yield* withCodexAppServerClient({
+          binaryPath: codexConfig.binaryPath,
+          daemonSocketPath: codexConfig.daemonSocketPath,
+          cwd,
+        });
+        const { config } = yield* client.request("config/read", { includeLayers: false, cwd });
+        const servers = config.mcp_servers;
+        const mcpServersOff = Object.fromEntries(
+          Object.keys(servers !== null && typeof servers === "object" ? servers : {}).map(
+            (name) => [name, { enabled: false }],
+          ),
+        );
+        const started = yield* client.request("thread/start", {
+          cwd,
+          ephemeral: true,
+          approvalPolicy: "never",
+          sandbox: "read-only",
+          config: {
+            "features.connectors": false,
+            "features.plugins": false,
+            "features.apps": false,
+            "features.codex_hooks": false,
+            "features.hooks": false,
+            mcp_servers: mcpServersOff,
+            model_reasoning_effort: selection.reasoningEffort,
+          },
+          threadSource: CODEX_THREAD_SOURCE[operation],
+        });
+        const threadId = started.thread.id;
+        const completed = yield* Deferred.make<string, TextGenerationError>();
+        let text = "";
+        yield* client.handleServerNotification("item/completed", (event) =>
+          Effect.sync(() => {
+            if (event.threadId === threadId && event.item.type === "agentMessage")
+              text = event.item.text;
+          }),
+        );
+        yield* client.handleServerNotification(
+          "turn/completed",
+          ({ threadId: completedThreadId, turn }) =>
+            completedThreadId !== threadId
+              ? Effect.void
+              : turn.status === "completed" && text.trim()
+                ? Deferred.succeed(completed, text).pipe(Effect.asVoid)
+                : Deferred.fail(
+                    completed,
+                    new TextGenerationError({
+                      operation,
+                      detail: `Codex daemon returned no usable output (${turn.status}).`,
+                    }),
+                  ).pipe(Effect.asVoid),
+        );
+        let activeTurnId: string | undefined;
+        yield* Effect.addFinalizer(() =>
+          Effect.suspend(() =>
+            activeTurnId
+              ? client
+                  .request("turn/interrupt", { threadId, turnId: activeTurnId })
+                  .pipe(Effect.ignore)
+              : Effect.void,
+          ).pipe(Effect.timeout("2 seconds"), Effect.ignore),
+        );
+        const schemaJson = yield* decodeJson(toJsonSchemaObject(outputSchemaJson));
+        const turn = yield* client.request("turn/start", {
+          threadId,
+          model: selection.model === "default" ? null : selection.model,
+          ...(serviceTier ? { serviceTier } : {}),
+          cwd,
+          approvalPolicy: "never",
+          sandboxPolicy: { type: "readOnly", networkAccess: false },
+          input: [
+            { type: "text", text: prompt },
+            ...imagePaths.map((path) => ({ type: "localImage" as const, path })),
+          ],
+          outputSchema: schemaJson,
+        });
+        activeTurnId = turn.turn.id;
+        const result = yield* Effect.raceFirst(Deferred.await(completed), client.awaitTermination);
+        activeTurnId = undefined;
+        return result;
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, commandSpawner),
+        Effect.timeout(investigate?.timeoutMs ?? CODEX_TIMEOUT_MS),
+        Effect.mapError((cause) =>
+          isTextGenerationError(cause)
+            ? cause
+            : new TextGenerationError({
+                operation,
+                detail: "Codex daemon text generation failed.",
+                cause,
+              }),
+        ),
+      );
+      return yield* Schema.decodeEffect(Schema.fromJsonString(outputSchemaJson))(output).pipe(
+        Effect.mapError(
+          (cause) =>
+            new TextGenerationError({
+              operation,
+              detail: "Codex returned invalid structured output.",
+              cause,
+            }),
+        ),
+      );
+    }
     const schemaJson = yield* encodeJsonForOperation(
       operation,
       toJsonSchemaObject(outputSchemaJson),
@@ -292,33 +437,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         : undefined;
       const effectiveConfig = resolved?.config ?? codexConfig;
       const effectiveEnvironment = resolved?.environment ?? resolvedEnvironment;
-      const snapshot = yield* getSnapshot;
-      const models = snapshot.models;
-      const requestedModel = modelSelection.model;
-      const listed = models.filter((candidate) => !candidate.isCustom);
-      // An unlisted slug is one this account can't run, e.g. gpt-6-luna on a ChatGPT login.
-      const requestedFamily = codexModelFamily(requestedModel);
-      const matchedModel =
-        models.find((candidate) => candidate.slug === requestedModel)?.slug ??
-        // Managed snapshots omit configured custom models; send those as requested.
-        readCustomModelEntries(codexConfig.customModels).find(
-          (entry) => entry.slug === requestedModel,
-        )?.slug ??
-        listed.find((candidate) => codexModelFamily(candidate.slug) === requestedFamily)?.slug;
-      const model =
-        matchedModel ??
-        listed.find((candidate) => candidate.isDefault)?.slug ??
-        listed.find((candidate) => !candidate.isLegacy)?.slug ??
-        listed[0]?.slug ??
-        requestedModel;
-      // The selection's options were chosen for the requested model and may not fit a fallback.
-      const fellBack = matchedModel === undefined && model !== requestedModel;
+      const { snapshot, model, reasoningEffort, fellBack } = yield* selectModel(modelSelection);
       const launchArgs = resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment);
-      const reasoningEffort =
-        (fellBack
-          ? undefined
-          : getModelSelectionStringOptionValue(modelSelection, "reasoningEffort")) ??
-        DEFAULT_TEXT_GENERATION_REASONING_EFFORT;
       const serviceTier =
         resolved || fellBack ? undefined : getCodexServiceTierOptionValue(modelSelection);
       const binary = effectiveConfig.binaryPath || "codex";

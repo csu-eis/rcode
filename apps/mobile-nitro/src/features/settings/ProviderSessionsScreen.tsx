@@ -109,6 +109,7 @@ function SessionList(props: {
   readonly picker: ReactNode;
 }) {
   const { environmentId, provider, projectId } = props;
+  const daemon = provider.nativeSessions?.source === "daemon";
   const m = useMessages();
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const [list] = useState(() =>
@@ -130,10 +131,11 @@ function SessionList(props: {
     const result = await list.importSession(session, (target) =>
       runAtomCommand(appAtomRegistry, serverEnvironment.importAcpRegistrySession, target),
     );
+    if (daemon && result?._tag === "Success") open(result.value.threadId);
     const reason = result === null ? null : acpSessionFailure(result, m);
     if (reason !== null) {
       void showReason(
-        m(msg("Could not import ACP session")),
+        daemon ? m(msg("Could not import native session")) : m(msg("Could not import ACP session")),
         reason,
         () => void importOne(session),
       );
@@ -163,7 +165,11 @@ function SessionList(props: {
         {problem === null ? null : (
           <ProblemRow
             key="problem"
-            title={m(msg("Could not list ACP sessions"))}
+            title={
+              daemon
+                ? m(msg("Could not list native sessions"))
+                : m(msg("Could not list ACP sessions"))
+            }
             reason={problem}
             retry={() => load()}
           />
@@ -177,7 +183,7 @@ function SessionList(props: {
         )}
         {sessions.map((session) => {
           const { sessionId, importedThreadId } = session;
-          const { name, line } = acpSessionText(session, m);
+          const { name, line } = acpSessionText(session, m, daemon);
           const needsImport = needsAcpSessionImport(session);
           const importing = importingId === sessionId;
           const deleting = deletingId === sessionId;

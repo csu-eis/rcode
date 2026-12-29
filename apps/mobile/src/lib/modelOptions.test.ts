@@ -24,6 +24,7 @@ describe("mobile model options", () => {
       driver: "codex",
       enabled: true,
       installed: true,
+      status: "ready",
       auth: { status: "authenticated" },
       models: [{ slug: "gpt-6", name: "GPT-6", isCustom: false, capabilities: null }],
     };
@@ -58,6 +59,7 @@ describe("mobile model options", () => {
           displayName: "OpenCode Work",
           enabled: true,
           installed: true,
+          status: "ready",
           auth: { status: "authenticated" },
           models: sources.map((source) => ({
             slug: `${source.id}/claude-fable-5`,
@@ -99,6 +101,7 @@ describe("mobile model options", () => {
       driver: instanceId,
       enabled: true,
       installed: true,
+      status: "ready",
       auth: { status: "authenticated" },
       models: [{ slug: "test", name: instanceId, capabilities: null }],
     }));
@@ -117,14 +120,15 @@ describe("mobile model options", () => {
 
   it("names two accounts of one provider apart when the server gives both the driver's name", () => {
     const config = {
-      providers: ["antigravity", "antigravity_2"].map((instanceId) => ({
+      providers: ["antigravity", "antigravity_2"].map((instanceId, index) => ({
         instanceId,
         driver: "antigravity",
         displayName: "Antigravity",
         enabled: true,
         installed: true,
+        status: "ready",
         availability: "available",
-        auth: { status: "authenticated" },
+        auth: { status: "authenticated", email: index === 0 ? "work@example.com" : "personal" },
         models: [{ slug: "gemini", name: "Gemini", capabilities: null }],
       })),
     } as unknown as ServerConfig;
@@ -132,6 +136,10 @@ describe("mobile model options", () => {
 
     expect(groups.map((group) => group.providerLabel)).toEqual(["Antigravity", "Antigravity 2"]);
     expect(groups.map((group) => group.models[0]?.providerBadge?.showBadge)).toEqual([true, true]);
+    expect(groups.map((group) => group.models[0]?.providerAccountName)).toEqual([
+      "work@\u2026",
+      "personal",
+    ]);
   });
 
   it("keeps accounts in the continuation group and excludes other providers", () => {
@@ -145,6 +153,7 @@ describe("mobile model options", () => {
         ...provider,
         enabled: true,
         installed: true,
+        status: "ready",
         auth: { status: "authenticated" },
         models: [{ slug: "test", name: "Test", capabilities: null }],
       })),
@@ -378,6 +387,7 @@ describe("synchronized mobile model visibility", () => {
       driver: "codex",
       enabled: true,
       installed: true,
+      status: "ready",
       auth: { status: "authenticated" },
       models,
     })),
@@ -455,6 +465,7 @@ describe("synchronized mobile model visibility", () => {
           driver: "codex",
           enabled: true,
           installed: true,
+          status: "ready",
           auth: { status: "authenticated" },
           models: [{ slug: "gpt-5.6-sol", name: "GPT", isCustom: false, capabilities: null }],
         },
@@ -463,6 +474,7 @@ describe("synchronized mobile model visibility", () => {
           driver: "claudeAgent",
           enabled: true,
           installed: true,
+          status: "ready",
           auth: { status: "authenticated" },
           models: [
             { slug: "claude-sonnet-5", name: "Sonnet", isCustom: false, capabilities: null },

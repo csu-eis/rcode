@@ -318,6 +318,7 @@ export const ServerProvider = Schema.Struct({
   ),
   nativeSessions: Schema.optional(
     Schema.Struct({
+      source: Schema.optionalKey(Schema.Literal("daemon")),
       canList: Schema.Boolean,
       canLoad: Schema.Boolean,
       canResume: Schema.Boolean,

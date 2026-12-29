@@ -1,4 +1,5 @@
 import { Toolbar } from "@base-ui/react/toolbar";
+import { resolveProviderInstanceAccountName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { memo, type Dispatch, type SetStateAction, useLayoutEffect, useRef, useState } from "react";
 import { msg, T, useMessages } from "gt-react";
@@ -68,6 +69,10 @@ const ModelPickerSidebarItem = memo(function ModelPickerSidebarItem(props: {
     props.selectableUnavailableInstanceIds?.has(props.entry.instanceId) ?? false;
   const isDisabled = (isUnavailable && !unavailableSelectionIsReachable) || isContextDisabled;
   const showInstanceBadge = shouldShowInstanceBadge(props.entry, props.instanceEntries);
+  const accountName = resolveProviderInstanceAccountName(
+    props.entry.snapshot,
+    props.entry.displayName,
+  );
   const tooltip = isUnavailable
     ? describeUnavailableInstance(props.entry, props.messageResolver)
     : isContextDisabled
@@ -99,6 +104,7 @@ const ModelPickerSidebarItem = memo(function ModelPickerSidebarItem(props: {
       aria-pressed={props.selected}
       type="button"
       aria-label={isUnavailable || isContextDisabled ? tooltip : props.entry.displayName}
+      aria-description={accountName}
     >
       <ProviderInstanceIcon
         driverKind={props.entry.driverKind}
@@ -133,6 +139,7 @@ const ModelPickerSidebarItem = memo(function ModelPickerSidebarItem(props: {
           align="center"
         >
           {tooltip}
+          {accountName && <div className="text-xs opacity-80">{accountName}</div>}
         </TooltipPopup>
       </Tooltip>
     </div>

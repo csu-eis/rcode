@@ -47,6 +47,7 @@ import {
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
+import { makeCodexDaemonSessions } from "../CodexDaemonSessions.ts";
 import {
   watchDirectoryEntry,
   watchDirectoryReplacements,
@@ -64,6 +65,7 @@ import {
   enrichProviderSnapshotWithVersionAdvisory,
   lookUpLatestVersion,
   makeCachedProviderMaintenanceResolution,
+  makeManualOnlyProviderMaintenanceCapabilities,
   makePackageManagedProviderMaintenanceResolver,
   resolveProviderMaintenanceCapabilitiesEffect,
   type ProviderMaintenanceCapabilities,
@@ -213,6 +215,14 @@ export const CodexDriver: ProviderDriver<
     enabled,
     config,
   }) {
+    const daemon = config.daemonSocketPath !== undefined;
+    if (daemon && config.setupMode === "managed") {
+      return yield* new ProviderDriverError({
+        driver: DRIVER_KIND,
+        instanceId,
+        detail: "An external Codex daemon cannot use managed ChatGPT setup.",
+      });
+    }
     if (config.setupMode === "managed")
       return yield* makeManagedCodexProvider({
         instanceId,
@@ -244,7 +254,12 @@ export const CodexDriver: ProviderDriver<
     const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
     const processEnv = withCodexSqliteHome(homeLayout, instanceEnv);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
-    const continuationIdentity = codexContinuationIdentity(homeLayout);
+    const continuationIdentity = daemon
+      ? {
+          driverKind: DRIVER_KIND,
+          continuationKey: `codex:daemon:${instanceId}:${config.daemonSocketPath}`,
+        }
+      : codexContinuationIdentity(homeLayout);
     const stampInstance = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
@@ -256,21 +271,25 @@ export const CodexDriver: ProviderDriver<
       ...stampInstance(draft),
       // The vendor installer puts `codex` on PATH, so it cannot fill a custom binary path.
       setup: {
-        canAuthenticate: true,
-        canInstall: ["", "codex"].includes(config.binaryPath.trim()),
+        canAuthenticate: !daemon,
+        canInstall: !daemon && ["", "codex"].includes(config.binaryPath.trim()),
       },
+      ...(daemon
+        ? { nativeSessions: { source: "daemon", canList: true, canLoad: true, canResume: true } }
+        : {}),
     });
-    yield* materializeCodexShadowHome(homeLayout).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: cause.message,
-            cause,
-          }),
-      ),
-    );
+    if (!daemon)
+      yield* materializeCodexShadowHome(homeLayout).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: cause.message,
+              cause,
+            }),
+        ),
+      );
     const effectiveConfig = {
       ...config,
       enabled,
@@ -279,18 +298,25 @@ export const CodexDriver: ProviderDriver<
       launchArgs: codexHomeLaunchArgs(pathService, homeLayout, config.launchArgs),
     } satisfies CodexSettings;
     const resolveInstallation = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(
-        makeCodexMaintenanceResolver(homeLayout.sharedHomePath),
-        {
-          binaryPath: effectiveConfig.binaryPath,
-          env: processEnv,
-          npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
-        },
-      ).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, pathService),
-      ),
+      daemon
+        ? Effect.succeed(
+            makeManualOnlyProviderMaintenanceCapabilities({
+              provider: DRIVER_KIND,
+              packageName: null,
+            }),
+          )
+        : resolveProviderMaintenanceCapabilitiesEffect(
+            makeCodexMaintenanceResolver(homeLayout.sharedHomePath),
+            {
+              binaryPath: effectiveConfig.binaryPath,
+              env: processEnv,
+              npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
+            },
+          ).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, pathService),
+          ),
     );
     const resolveMaintenance: typeof resolveInstallation = (options) =>
       resolveInstallation(options).pipe(
@@ -302,7 +328,7 @@ export const CodexDriver: ProviderDriver<
       instanceId,
       driver: DRIVER_KIND,
       checksVersionAtHandshake: true,
-      requiresInstallationWhileRunning: true,
+      requiresInstallationWhileRunning: !daemon,
       viewedIdlePolicy: () => codexViewedIdlePolicy(Deferred.await(login.changed)),
       getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
@@ -405,20 +431,22 @@ export const CodexDriver: ProviderDriver<
     // The auth.json directory. Auth overlays use effectiveHomePath; the continuation key would
     // conflate them with shared homes.
     const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
-    const auth = yield* makeCodexCliAuth({
-      instanceId,
-      credentialKey: `codex:${accountKey}`,
-      launch: {
-        binaryPath: effectiveConfig.binaryPath,
-        homePath: effectiveConfig.homePath,
-        launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-        environment: processEnv,
-      },
-      onChanged: codexHelper.invalidateAll.pipe(
-        Effect.andThen(snapshot.refresh),
-        Effect.ignoreCause({ log: true }),
-      ),
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    const auth = daemon
+      ? undefined
+      : yield* makeCodexCliAuth({
+          instanceId,
+          credentialKey: `codex:${accountKey}`,
+          launch: {
+            binaryPath: effectiveConfig.binaryPath,
+            homePath: effectiveConfig.homePath,
+            launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+            environment: processEnv,
+          },
+          onChanged: codexHelper.invalidateAll.pipe(
+            Effect.andThen(snapshot.refresh),
+            Effect.ignoreCause({ log: true }),
+          ),
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     const textGeneration = yield* makeCodexTextGeneration(
       effectiveConfig,
       processEnv,
@@ -434,6 +462,7 @@ export const CodexDriver: ProviderDriver<
             snapshot.getSnapshot,
             probeSkills({
               binaryPath: effectiveConfig.binaryPath,
+              daemonSocketPath: effectiveConfig.daemonSocketPath,
               homePath: effectiveConfig.homePath,
               launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
               cwd,
@@ -556,7 +585,7 @@ export const CodexDriver: ProviderDriver<
         return homeFileChanges(replaced).pipe(Stream.ignoreCause({ log: true }));
       }),
     );
-    if (effectiveConfig.enabled) {
+    if (effectiveConfig.enabled && !daemon) {
       // A shared config created after overlay setup has no link yet. Only add the
       // missing file before debouncing both events. Leave local files and live locks alone.
       const linkSharedConfig = Effect.gen(function* () {
@@ -597,9 +626,12 @@ export const CodexDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot,
+      ...(config.daemonSocketPath === undefined
+        ? {}
+        : { nativeDaemonSessions: yield* makeCodexDaemonSessions(config.daemonSocketPath) }),
       snapshotForCwd,
-      consumeResetCredit,
-      auth,
+      ...(!daemon ? { consumeResetCredit } : {}),
+      ...(auth === undefined ? {} : { auth }),
       invalidateCaches: codexHelper.invalidateAll,
       // On Windows the idle helper locks the executable the updater must replace.
       beforeUpdate: codexHelper.invalidateAll,

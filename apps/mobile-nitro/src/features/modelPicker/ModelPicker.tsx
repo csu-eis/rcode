@@ -207,6 +207,7 @@ type RailRowMap = {
   rail: {
     readonly id: Rail;
     readonly title: string;
+    readonly accountName?: string;
     readonly driver: string | null;
     readonly iconUrl: string | null;
     readonly badge: ModelOption["providerBadge"];
@@ -222,6 +223,7 @@ const isSameBadge = (left: ModelOption["providerBadge"], right: ModelOption["pro
 type MainRowMap = {
   header: {
     readonly title: string;
+    readonly accountName?: string;
     readonly driver: string | null;
     readonly iconUrl: string | null;
     readonly icon: string | null;
@@ -288,7 +290,9 @@ function RailItemView(props: RailRowMap["rail"]) {
     <View layout={{ alignItems: "center", paddingBottom: 6 }}>
       <Pressable
         onPress={() => actions?.current.selectRail(props.id)}
-        accessibilityTitle={props.title}
+        accessibilityTitle={
+          props.accountName ? `${props.title}, ${props.accountName}` : props.title
+        }
         layout={{ width: 44, height: 44, justifyContent: "center", alignItems: "center" }}
         style={{
           background: props.selected ? theme.groupedCard : theme.screenClear,
@@ -353,6 +357,7 @@ function SectionHeaderView(props: MainRowMap["header"]) {
         <ProviderIcon driver={props.driver} iconUrl={props.iconUrl} size={15} />
       ) : null}
       <Text
+        layout={{ flexShrink: 1 }}
         fontSize={13}
         fontWeight="semibold"
         color={theme.secondary}
@@ -361,6 +366,17 @@ function SectionHeaderView(props: MainRowMap["header"]) {
       >
         {props.title}
       </Text>
+      {props.accountName && (
+        <Text
+          layout={{ flexShrink: 1 }}
+          fontSize={12}
+          color={theme.secondary}
+          numberOfLines={1}
+          iosRenderer="label"
+        >
+          {props.accountName}
+        </Text>
+      )}
     </View>
   );
 }
@@ -954,6 +970,7 @@ function ModelPickerContent() {
           rail: (left, right) =>
             left.data.id === right.data.id &&
             left.data.title === right.data.title &&
+            left.data.accountName === right.data.accountName &&
             left.data.driver === right.data.driver &&
             left.data.iconUrl === right.data.iconUrl &&
             isSameBadge(left.data.badge, right.data.badge) &&
@@ -968,6 +985,7 @@ function ModelPickerContent() {
         isContentEqualByType: {
           header: (left, right) =>
             left.data.title === right.data.title &&
+            left.data.accountName === right.data.accountName &&
             left.data.driver === right.data.driver &&
             left.data.iconUrl === right.data.iconUrl &&
             left.data.icon === right.data.icon,
@@ -1043,6 +1061,9 @@ function ModelPickerContent() {
       data: {
         id: group.providerKey as Rail,
         title: group.providerLabel,
+        ...(group.models[0]?.providerAccountName
+          ? { accountName: group.models[0].providerAccountName }
+          : {}),
         driver: group.driver as string | null,
         iconUrl: group.providerIconUrl,
         badge: group.providerBadge,
@@ -1090,6 +1111,9 @@ function ModelPickerContent() {
         key: `header:${activeGroup.providerKey}`,
         data: {
           title: activeGroup.providerLabel,
+          ...(activeGroup.models[0]?.providerAccountName
+            ? { accountName: activeGroup.models[0].providerAccountName }
+            : {}),
           driver: activeGroup.driver,
           iconUrl: activeGroup.providerIconUrl,
           icon: null,

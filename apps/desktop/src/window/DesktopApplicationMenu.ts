@@ -8,6 +8,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import { desktopDownloadPage } from "@t3tools/shared/cliRelease";
 import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
+import { DEFAULT_CLIENT_LANGUAGE } from "@t3tools/contracts/settings";
 import * as Electron from "electron";
 import { msg } from "gt-i18n";
 
@@ -506,15 +507,17 @@ export const make = Effect.gen(function* () {
     yield* electronMenu.setApplicationMenu(template);
   }).pipe(Effect.withSpan("desktop.menu.configure"));
 
-  // Load the saved language before the first build so the menu never starts in English.
+  // Apply the preference before building the native menu to avoid showing the wrong language.
   const applySavedLanguage = Effect.gen(function* () {
     if (Option.isNone(clientSettings)) return;
     const saved = yield* clientSettings.value.get.pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isSome(saved)) {
-      yield* applyLanguage(saved.value.language).pipe(
-        Effect.provideService(ElectronApp.ElectronApp, electronApp),
-      );
-    }
+    const language = Option.match(saved, {
+      onNone: () => DEFAULT_CLIENT_LANGUAGE,
+      onSome: (settings) => settings.language,
+    });
+    yield* applyLanguage(language).pipe(
+      Effect.provideService(ElectronApp.ElectronApp, electronApp),
+    );
   });
 
   yield* frontend.onChange(() => runFork(configure));

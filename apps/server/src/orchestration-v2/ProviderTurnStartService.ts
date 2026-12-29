@@ -1489,6 +1489,35 @@ export const layer: Layer.Layer<
           });
         },
       );
+      const daemonBinding = providerThread.nativeMetadata?.daemonBinding;
+      if (daemonBinding !== undefined) {
+        const policy = sharedPolicy ?? (yield* resolvePolicy);
+        const cwd = policy._tag === "Success" ? policy.success.cwd : null;
+        const physicalCwd =
+          cwd === null
+            ? null
+            : yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => null));
+        const providers = Option.isSome(providerRegistry)
+          ? yield* providerRegistry.value.getProviders
+          : [];
+        const provider = providers.find(({ instanceId }) => instanceId === run.providerInstanceId);
+        if (
+          providerThread.nativeThreadRef === null ||
+          providerThread.providerInstanceId !== run.providerInstanceId ||
+          provider?.continuation?.groupKey !== daemonBinding.continuationKey ||
+          physicalCwd !== daemonBinding.cwd
+        ) {
+          const detail =
+            "Restore the original daemon provider and working directory before sending in this conversation.";
+          yield* settleStartFailure({
+            signal: "native-daemon-binding-changed",
+            title: "Native session unavailable",
+            error: new Error(detail),
+            message: detail,
+          });
+          return;
+        }
+      }
       if (
         expandAssistantCitationsForProvider(providerMessage.text).length >
         PROVIDER_SEND_TURN_MAX_INPUT_CHARS
@@ -1870,7 +1899,7 @@ export const layer: Layer.Layer<
               checkpointScope,
               sourceOrdinalWithinScope,
             });
-      const brokenNativeThread = providerThread.status === "error";
+      const brokenNativeThread = daemonBinding === undefined && providerThread.status === "error";
       const initialNativeThreadId = brokenNativeThread
         ? undefined
         : providerThread.nativeThreadRef?.nativeId;
@@ -1897,18 +1926,19 @@ export const layer: Layer.Layer<
       // An imported session whose history was never copied and that ran no turn here: T3 holds
       // nothing to carry into a fresh session, so a reply there would start an unrelated conversation.
       const requireExistingSession =
-        importedProviderThreadId !== undefined &&
-        providerThread.forkedFrom === null &&
-        (providerThread.id === importedProviderThreadId ||
-          providerThread.id ===
-            IdAllocator.deriveReimportedProviderThread(
-              importedProviderThreadId,
-              projection.thread.id,
-            )) &&
-        projection.thread.historyOrigin !== "v1_import" &&
-        !hasDeliveredTurn &&
-        // The start window holds only some completed runs, so it can leave out an older delivered turn.
-        !(yield* fullTurnRecords).providerTurns.some(deliveredHere);
+        daemonBinding !== undefined ||
+        (importedProviderThreadId !== undefined &&
+          providerThread.forkedFrom === null &&
+          (providerThread.id === importedProviderThreadId ||
+            providerThread.id ===
+              IdAllocator.deriveReimportedProviderThread(
+                importedProviderThreadId,
+                projection.thread.id,
+              )) &&
+          projection.thread.historyOrigin !== "v1_import" &&
+          !hasDeliveredTurn &&
+          // The start window holds only some completed runs, so it can leave out an older delivered turn.
+          !(yield* fullTurnRecords).providerTurns.some(deliveredHere));
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
         brokenNativeThread &&
@@ -3238,7 +3268,7 @@ export const layer: Layer.Layer<
             Effect.as(true),
             Effect.catchTags({ ContextHandoffBudgetError: () => Effect.succeed(false) }),
           );
-          if (fits) return resumed.success;
+          if (fits || daemonBinding !== undefined) return resumed.success;
           const freshThread = { ...resumed.success, nativeThreadRef: null };
           const freshContext = handoffContextForThread(freshThread);
           const handoff = rewoundHandoff ?? (yield* recoveryHandoff)?.handoff;
