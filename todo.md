@@ -66,8 +66,9 @@
 - [x] 用户显式选择时，复用 `ThreadLaunchService` 的 `importedNativeThread` 和 `AgentSessionImporter` 的原生历史读取；以实例和原生 ID 查找已有 RCode 线程并去重。续聊校验实例、配置的 daemon 端点和原工作目录，不以新建会话兜底。账号由运行时管理，不应将同一个端点重绑到其他账号。
 - [ ] 用非 RCode 客户端预先创建测试会话，验证远程端能找到、读取、连续对话和重连；重复选择不生成新线程。运行中的外部回合不自动接管或重发，无法证明安全控制权时不允许并发写入。
 
-## 6. CC Switch 三账号隔离
+## 6. CC Switch 共享会话
 
 - [x] 确认 CC Switch 4.0.64 的三个官方 Copilot 卡片分别绑定不同账号，可通过“打开终端”按账号启动交互式 CLI。只有走 HTTP 聚合方案才需要为各账号配置独立的聚合供应商；官方卡片启动的 CLI 不会自动成为可供 RCode 连接的 headless SDK Runtime。
-- [ ] 每个账号对应一个独立的 GitHub Copilot 实例，用账号名显示，分别配置 Runtime 本机端口、令牌和 `COPILOT_HOME`。会话绑定到原实例与 Runtime，不能把同一个实例 ID 改绑到另一账号。每个 Runtime 只发布属于该账号的模型路由，不复制 CC Switch OAuth 凭据，也不以切换默认账号或故障转移来模拟三个实例。
-- [ ] 实机 CC Switch 有三个已登录账号，但当前聚合目录只发布账号 3 的 Copilot 路由；账号 2 的历史路由不能作为当前可用证明。保持默认供应商不变，待另外两账号以独立供应商加入 CC Switch 的聚合名单、发布可用路由后，逐个验证实例名、模型选择、流式请求归属和会话隔离。目录里出现不代表账号支持该模型的 Responses 路径；例如账号 3 的 `gemini-4-carbon` 实测被 CC Switch 拒绝。
+- [x] 按用户选择，仅保留两个账号的 24 条已实测路由。使用同一实例与会话目录，按「账号 · 模型」手动切换下一轮的上游；不复制 OAuth 凭据、不自动切换账号。原生 ID 和历史在切换和重启后保留。
+- [x] Copilot 支持由 RCode 按实例托管共享的 stdio Runtime，保留现有外部 `daemonPort` 或独立进程模式。隔离环境已验证子进程随服务退出、跨账号续聊、过滤未发布路由、GPT-6.3 Astra 默认选择及 `high` / `low` 请求实际归属。
+- [x] `/session`、`/session info|checkpoints|files|plan`、`/usage`、`/context`、`/cwd` 由 Copilot SDK 直接返回文本，不作为模型提示词。

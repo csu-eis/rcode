@@ -8,6 +8,20 @@ Run the [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-
 2. Open **Settings → Providers**, select the environment, and enable **GitHub Copilot** (set **Command** if `copilot` is not on `PATH`).
 3. Click **Sign in**. If you already use the GitHub CLI (`gh`), Copilot can use that login and you can skip this step.
 
+## Share one Copilot runtime
+
+In **Settings → Providers → GitHub Copilot**, turn on **Share one Copilot runtime**.
+RCode starts the installed Copilot CLI when needed and shares one process across that
+instance's conversations. It uses a private stdio connection, not a listening port.
+Disabling the provider or stopping RCode closes that process. Turn off sharing to return
+to separate CLI processes. Per-project process environment overrides require separate processes.
+
+When moving from an external runtime, finish any active turns, stop the old runtime and
+remove `daemonPort` first. Keep the same instance and set `COPILOT_HOME` in its environment
+to the old runtime's folder. Do not run two writers against that folder. To choose between
+accounts in one conversation, configure distinct, account-qualified models in that folder's
+`providers.json`. Switching models sends the necessary conversation context to the chosen account.
+
 ## Use an existing Copilot runtime
 
 For a separate, locally managed runtime, use a compatible CLI in headless mode
@@ -85,8 +99,10 @@ copying GitHub OAuth credentials into RCode. Paired clients still connect only t
 For multiple accounts **using the HTTP proxy**, add each as a separate provider in
 [CC Switch aggregation](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/zh/4-proxy/4.6-aggregation.md).
 Signing in to an account does not publish a model route by itself. In RCode, name each GitHub
-Copilot instance for its account and give it a separate runtime, `COPILOT_HOME`, and SDK port.
-Include only that account's qualified model routes in its `providers.json`. Try a short turn on
+Copilot instance for its account if you want separate histories. For shared history, use one
+instance with distinct provider names and label each model with its account. Only configure
+routes you have verified. Refreshing checks the local gateway's published model catalog,
+not permission to run inference. Try a short turn on
 each route you plan to use; a model in the catalog may not support the Responses endpoint on
 that account.
 
@@ -139,6 +155,7 @@ If your company manages Copilot, its [managed settings](https://docs.github.com/
 - **Background commands**: A command Copilot leaves running keeps updating its output in the thread after the turn ends.
 - **Stop and resume**: **Resume** continues a stopped turn where it left off. Interrupting with a new message leaves background commands and agents running.
 - **Skills and commands**: Copilot's own skills appear in the composer's `$` menu. `/review`, `/security-review`, `/research`, `/rubber-duck`, and `/init` work as they do in the Copilot CLI.
+- **Session details**: Send `/session` or `/session info` for the native ID and working directory. `/session checkpoints`, `/session files`, `/session plan`, `/usage`, `/context`, and `/cwd` also return Copilot's own text without sending a model prompt. Use these without attachments.
 - **`/init suppress`**: Turn off `/init` suggestions in the current folder. The command itself sends no prompt to the model. If you press **Stop** before Copilot replies, the change may still take effect. It's safe to send the command again to confirm.
 - **MCP servers**: Copilot loads the servers from its own config. If one needs you to sign in, T3 Code shows a sign-in link.
 - **Copilot in the terminal**: If you continue the same conversation in the Copilot CLI, close it there before you send another message in T3 Code.

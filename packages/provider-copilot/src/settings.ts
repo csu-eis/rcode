@@ -6,6 +6,12 @@ import * as Schema from "effect/Schema";
 
 export const CopilotSettings = makeProviderSettingsSchema(
   {
+    managedRuntime: Schema.optionalKey(Schema.Boolean).pipe(
+      Schema.annotateKey({
+        title: "Share one Copilot runtime",
+        providerSettingsForm: { control: "switch" },
+      }),
+    ),
     daemonPort: Schema.optionalKey(
       Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 })),
     ).pipe(Schema.annotateKey({ providerSettingsForm: { hidden: true } })),
@@ -26,7 +32,7 @@ export const CopilotSettings = makeProviderSettingsSchema(
     ),
   },
   {
-    order: ["binaryPath"],
+    order: ["binaryPath", "managedRuntime"],
   },
 );
 export type CopilotSettings = typeof CopilotSettings.Type;

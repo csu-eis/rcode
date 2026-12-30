@@ -100,6 +100,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Launch arguments", msg("Launch arguments")],
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
+  ["Share one Copilot runtime", msg("Share one Copilot runtime")],
   ["Sign-in method", msg("Sign-in method")],
   ["API key", msg("API key")],
   ["Google Cloud project", msg("Google Cloud project")],

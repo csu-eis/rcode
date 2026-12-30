@@ -296,6 +296,11 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
     return true;
   }
 
+  if (provider.driver === ProviderDriverKind.make("githubCopilot")) {
+    // A missing route may belong to a disconnected account, not a temporarily incomplete catalog.
+    return false;
+  }
+
   if (provider.driver === ProviderDriverKind.make("claudeAgent")) {
     // Claude Code keeps one gateway model cache per Claude home, for one base URL at a time, so a
     // ready probe can omit this instance's gateway models after another instance or a terminal

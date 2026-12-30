@@ -24,12 +24,12 @@ import * as Result from "effect/Result";
 import type { CopilotSettings } from "../settings.ts";
 import {
   COPILOT_FALLBACK_CAPABILITIES,
-  COPILOT_FALLBACK_MODELS,
   copilotProviderModels,
   withCopilotAgents,
 } from "./models.ts";
 import {
   COPILOT_PROMPT_COMMANDS,
+  COPILOT_INFO_COMMANDS,
   COPILOT_PROVIDER,
   copilotCall,
   CopilotSdk,
@@ -56,6 +56,7 @@ const PRESENTATION = {
 const COPILOT_SLASH_COMMANDS = [
   { ...COMPACT_SLASH_COMMAND, input: { hint: "Optional instructions" } },
   ...COPILOT_PROMPT_COMMANDS,
+  ...COPILOT_INFO_COMMANDS,
 ];
 
 const PLAN_LABELS: Readonly<Record<string, string>> = {
@@ -103,11 +104,11 @@ const snapshot = (
     models: withCopilotAgents(
       providerModelsFromSettings(
         found.models === undefined
-          ? COPILOT_FALLBACK_MODELS
+          ? []
           : copilotProviderModels(found.models, found.autoTiers ?? []),
         settings.customModels,
         COPILOT_FALLBACK_CAPABILITIES,
-      ),
+      ).filter((model) => !model.isCustom),
       found.agents ?? [],
     ),
     slashCommands: settings.enabled ? COPILOT_SLASH_COMMANDS : [],

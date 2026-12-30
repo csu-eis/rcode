@@ -1,4 +1,4 @@
-import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import { DEFAULT_MODEL, type ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import * as Schema from "effect/Schema";
@@ -17,16 +17,6 @@ const AUTO_TIER_OPTION_ID = "autoTier";
 const DEFAULT_AGENT = "default";
 
 export const COPILOT_FALLBACK_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
-
-export const COPILOT_FALLBACK_MODELS: ReadonlyArray<ServerProviderModel> = [
-  {
-    slug: COPILOT_AUTO_MODEL,
-    name: "Auto",
-    isCustom: false,
-    isDefault: true,
-    capabilities: COPILOT_FALLBACK_CAPABILITIES,
-  },
-];
 
 export const copilotModel = (selection: ModelSelection) =>
   selection.model === "default" ? COPILOT_AUTO_MODEL : selection.model;
@@ -266,9 +256,25 @@ export function copilotProviderModels(
   models: ReadonlyArray<CopilotModel>,
   autoTiers: ReadonlyArray<CopilotAutoTier>,
 ): ReadonlyArray<ServerProviderModel> {
-  return models.flatMap((model) => {
-    // Copilot lists Fusion's higher levels as models too, but runs them as levels of Auto.
-    if (model.policy?.state === "disabled" || needsExperimentalMode(model.id)) return [];
+  const available = models.filter(
+    (model) =>
+      !model.utility &&
+      model.policy?.state !== "disabled" &&
+      !needsExperimentalMode(model.id) &&
+      !model.issues?.some(
+        ({ code }) => code === "model_not_supported" || code === "model_unavailable",
+      ) &&
+      !(
+        model.id === COPILOT_AUTO_MODEL &&
+        autoTiers.length > 0 &&
+        !autoTiers.some((tier) => tier.status?.enabled)
+      ),
+  );
+  const preferred =
+    available.find(({ id }) => id === DEFAULT_MODEL) ??
+    available.find(({ id }) => id.endsWith(`/${DEFAULT_MODEL}`)) ??
+    available.find(({ id }) => id === COPILOT_AUTO_MODEL);
+  return available.flatMap((model) => {
     const notice = modelNotice(model);
     return [
       {
@@ -276,7 +282,7 @@ export function copilotProviderModels(
         name:
           model.id === COPILOT_AUTO_MODEL && isFusion(autoTiers) ? "Copilot Fusion" : model.name,
         isCustom: false,
-        ...(model.id === COPILOT_AUTO_MODEL ? { isDefault: true } : {}),
+        ...(model === preferred ? { isDefault: true } : {}),
         ...(notice === undefined ? {} : { notice }),
         capabilities: createModelCapabilities({
           optionDescriptors:

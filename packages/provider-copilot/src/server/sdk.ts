@@ -16,9 +16,15 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as RcRef from "effect/RcRef";
+import * as Semaphore from "effect/Semaphore";
+import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -105,6 +111,46 @@ type SessionProviders = NonNullable<
 
 const savedModelId = ({ provider, id }: Pick<SavedModel, "provider" | "id">) => `${provider}/${id}`;
 
+const decodeRouteCatalog = HttpClientResponse.schemaBodyJson(
+  Schema.Struct({
+    models: Schema.Array(
+      Schema.Struct({
+        slug: Schema.String,
+        visibility: Schema.optional(Schema.String),
+        supported_in_api: Schema.optional(Schema.Boolean),
+        default_reasoning_level: Schema.optional(Schema.NullOr(Schema.String)),
+        supported_reasoning_levels: Schema.optional(
+          Schema.Array(Schema.Struct({ effort: Schema.String })),
+        ),
+      }),
+    ),
+  }),
+);
+
+// Only intersect the user's configured routes. The gateway also advertises other accounts.
+const readRouteCatalog = (baseUrl: string) =>
+  HttpClient.get(`${baseUrl}/models`).pipe(
+    Effect.flatMap(HttpClientResponse.filterStatusOk),
+    Effect.flatMap(decodeRouteCatalog),
+    Effect.map(
+      ({ models }) =>
+        new Map(
+          models
+            .filter(
+              (model) =>
+                model.supported_in_api !== false &&
+                (model.visibility === undefined || model.visibility === "list"),
+            )
+            .map((model) => [model.slug, model] as const),
+        ),
+    ),
+    Effect.provide(FetchHttpClient.layer),
+    Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.timeout("4 seconds"),
+    Effect.orElseSucceed(() => new Map<string, never>()),
+  );
+
 const decodeProvidersFile = Schema.decodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -155,6 +201,7 @@ const readSavedReasoningEfforts = Effect.fn("CopilotSdk.readSavedReasoningEffort
 const savedModel = (
   model: SavedModel,
   reasoningEfforts: ReadonlyArray<string> | undefined,
+  defaultEffort?: string | null,
 ): CopilotModel => {
   const maxPromptTokens = model.maxPromptTokens ?? model.capabilities?.limits?.max_prompt_tokens;
   return {
@@ -164,6 +211,9 @@ const savedModel = (
       limits: maxPromptTokens === undefined ? {} : { max_prompt_tokens: maxPromptTokens },
     },
     ...(reasoningEfforts === undefined ? {} : { supportedReasoningEfforts: [...reasoningEfforts] }),
+    ...(defaultEffort && reasoningEfforts?.includes(defaultEffort)
+      ? { defaultReasoningEffort: defaultEffort }
+      : {}),
   };
 };
 
@@ -249,6 +299,17 @@ export const COPILOT_PROMPT_COMMANDS = [
   { name: "init", description: "Write Copilot instructions for this repository" },
 ] as const;
 
+export const COPILOT_INFO_COMMANDS = [
+  {
+    name: "session",
+    description: "Show Copilot session details",
+    input: { hint: "info | checkpoints | files | plan" },
+  },
+  { name: "usage", description: "Show Copilot session usage" },
+  { name: "context", description: "Show Copilot context window usage" },
+  { name: "cwd", description: "Show the current working directory" },
+] as const;
+
 const PROMPT_COMMANDS: ReadonlySet<string> = new Set(
   COPILOT_PROMPT_COMMANDS.map(({ name }) => name),
 );
@@ -315,10 +376,12 @@ export interface CopilotSessionHandle {
   readonly commandNames: () => Promise<ReadonlyArray<string>>;
   /** The prompt a skill or command stands for, as when it is invoked in Copilot's own CLI. */
   readonly commandPrompt: (name: string, input: string) => Promise<string>;
+  readonly commandText: (name: string, input: string) => Promise<string>;
   readonly suppressInitSuggestion: () => Promise<string>;
 }
 
 export interface CopilotClientHandle {
+  readonly hasExited?: () => boolean;
   /** Rejects as soon as the runtime behind the client is gone. */
   readonly ping: () => Promise<void>;
   readonly version: () => Promise<string>;
@@ -379,7 +442,9 @@ export interface CopilotClientInput {
   readonly binaryPath: string;
   readonly daemon?:
     | { readonly port: number; readonly connectionToken: Redacted.Redacted<string> }
+    | { readonly borrow: Effect.Effect<CopilotClientHandle, CopilotSdkError, Scope.Scope> }
     | undefined;
+  readonly sharedRuntime?: boolean;
   readonly environment: NodeJS.ProcessEnv;
   readonly cwd: string;
   /** The thread whose session this is; probes and text generation have none. */
@@ -764,6 +829,11 @@ function sessionHandle(
           throw new Error(`/${name} works only in Copilot's own CLI.`);
       }
     },
+    commandText: async (name, input) => {
+      const result = await session.rpc.commands.invoke({ name, input });
+      if (result.kind !== "text") throw new Error(`Copilot did not return text for /${name}.`);
+      return NodeUtil.stripVTControlCharacters(result.text);
+    },
     suppressInitSuggestion: async () => {
       const result = await session.rpc.commands.invoke({ name: "init", input: "suppress" });
       if (result.kind !== "text") throw new Error("Expected a text reply to /init suppress.");
@@ -839,7 +909,12 @@ const makeSpawnedRuntime = Effect.fn("CopilotSdk.spawnedRuntime")(function* (
   const runSync = Effect.runSyncWith(yield* Effect.context<never>());
   const runtime = sdk.RuntimeConnection.forSpawnedStdio({
     path: command,
-    args: [...args],
+    args: [
+      ...args,
+      ...(input.sharedRuntime && input.environment.COPILOT_PROVIDERS_CONFIG
+        ? ["--no-auto-login"]
+        : []),
+    ],
     workingDirectory: input.cwd,
     env: runtimeEnvironment(input.environment),
     onProcessSpawn: (child) => {
@@ -854,10 +929,16 @@ const makeSpawnedRuntime = Effect.fn("CopilotSdk.spawnedRuntime")(function* (
       );
     },
   });
-  return { runtime, executable, beginTeardown: stopper.beginTeardown };
+  return {
+    runtime,
+    executable,
+    beginTeardown: stopper.beginTeardown,
+    hasExited: () => Deferred.isDoneUnsafe(exited),
+  };
 });
 
 const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientInput) {
+  if (input.daemon && "borrow" in input.daemon) return yield* input.daemon.borrow;
   const sdk = yield* Effect.promise(() => import("@microsoft/copilot-sdk"));
   const connection = input.daemon
     ? {
@@ -1015,14 +1096,47 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
     Effect.provideService(Path.Path, yield* Path.Path),
   );
   const ownModels = async () => {
-    const { models } = await savedProviders();
-    if (models.length === 0 || environmentProvider !== undefined || input.daemon) {
-      return models.map((model) => savedModel(model, undefined));
+    const { models, providers } = await savedProviders();
+    const byName = new Map(providers.map(({ provider }) => [provider.name, provider]));
+    const routes = new Map<string, Effect.Success<ReturnType<typeof readRouteCatalog>>>();
+    const efforts =
+      models.length === 0 || environmentProvider !== undefined || input.daemon
+        ? undefined
+        : await runPromise(savedReasoningEfforts);
+    const listed: CopilotModel[] = [];
+    for (const model of models) {
+      const provider = byName.get(model.provider);
+      if (!provider) continue;
+      const base = provider.baseUrl?.replace(/\/$/u, "");
+      const wire = model.wireModel ?? model.id;
+      if (
+        base &&
+        /^http:\/\/127\.0\.0\.1:\d+\/v1$/u.test(base) &&
+        wire.startsWith("ccs-") &&
+        wire.includes("/")
+      ) {
+        let catalog = routes.get(base);
+        if (!catalog) {
+          catalog = await runPromise(readRouteCatalog(base));
+          routes.set(base, catalog);
+        }
+        const route = catalog.get(wire);
+        if (!route) continue;
+        listed.push(
+          savedModel(
+            model,
+            route.supported_reasoning_levels?.map(({ effort }) => effort),
+            route.default_reasoning_level,
+          ),
+        );
+      } else {
+        listed.push(savedModel(model, efforts?.get(savedModelId(model))));
+      }
     }
-    const efforts = await runPromise(savedReasoningEfforts);
-    return models.map((model) => savedModel(model, efforts.get(savedModelId(model))));
+    return listed;
   };
   const handle: CopilotClientHandle = {
+    ...("hasExited" in connection ? { hasExited: connection.hasExited } : {}),
     ping: async () => {
       await client.ping();
     },
@@ -1071,7 +1185,11 @@ const openClient = Effect.fn("CopilotSdk.open")(function* (input: CopilotClientI
     models: async () => {
       const own = await ownModels();
       try {
-        return [...(await client.listModels()), ...own];
+        // listModels caches until disconnect; a shared runtime can outlive a policy change.
+        const native = input.sharedRuntime
+          ? (await client.rpc.models.list({})).models
+          : await client.listModels();
+        return [...native, ...own];
       } catch (cause) {
         if (own.length > 0 && failureReason(cause) === "not_signed_in") return own;
         throw cause;
@@ -1156,3 +1274,30 @@ export class CopilotSdk extends Context.Reference<{
 }>("@t3tools/provider-copilot/server/CopilotSdk", {
   defaultValue: () => ({ open: openClient }),
 }) {}
+
+/** The provider owns the stdio process; a probe, thread or history reader only borrows it. */
+export const makeSharedCopilotRuntime = Effect.fn("CopilotSdk.makeSharedRuntime")(function* (
+  input: Pick<CopilotClientInput, "binaryPath" | "cwd" | "environment">,
+) {
+  const sdk = yield* CopilotSdk;
+  const fs = yield* FileSystem.FileSystem;
+  const runtime = yield* RcRef.make({
+    acquire: fs.makeDirectory(input.cwd, { recursive: true }).pipe(
+      Effect.mapError(
+        (cause) => new CopilotSdkError({ operation: "mkdir", reason: "request_failed", cause }),
+      ),
+      Effect.andThen(sdk.open({ ...input, sharedRuntime: true })),
+    ),
+    idleTimeToLive: "Infinity",
+  });
+  const lock = yield* Semaphore.make(1);
+  const borrow = lock.withPermit(
+    Effect.gen(function* () {
+      const client = yield* RcRef.get(runtime);
+      if (!client.hasExited?.()) return client;
+      yield* RcRef.invalidate(runtime);
+      return yield* RcRef.get(runtime);
+    }),
+  );
+  return { borrow };
+});

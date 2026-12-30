@@ -160,6 +160,10 @@ export class FakeCopilotSession {
       },
       abortCompaction: () => call("abortCompaction"),
       commandNames: async () => Object.keys(this.skills),
+      commandText: async (name, input) => {
+        await call(`command:${name}:${input}`);
+        return `Output of /${name} ${input}`.trim();
+      },
       commandPrompt: async (name) => {
         const prompt = this.skills[name];
         if (prompt === undefined) throw new Error("Unknown command");

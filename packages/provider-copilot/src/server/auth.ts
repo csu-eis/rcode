@@ -13,6 +13,7 @@ import {
   CopilotSdk,
   errorText,
   type CopilotClientHandle,
+  type CopilotClientInput,
   type CopilotSignInRequest,
   type CopilotSignInStep,
 } from "./sdk.ts";
@@ -71,6 +72,7 @@ export const makeCopilotAuth = Effect.fn("makeCopilotAuth")(function* (options: 
   /** The instance brings its own GitHub token, so there is no saved login to change. */
   readonly usesOwnToken: boolean;
   readonly binaryPath: string;
+  readonly daemon?: CopilotClientInput["daemon"];
   readonly environment: NodeJS.ProcessEnv;
   readonly cwd: string;
   /** Refreshes the provider status, which reads the login in a new CLI process. */
@@ -99,6 +101,7 @@ export const makeCopilotAuth = Effect.fn("makeCopilotAuth")(function* (options: 
       return yield* sdk
         .open({
           binaryPath: options.binaryPath,
+          daemon: options.daemon,
           environment: options.environment,
           cwd: options.cwd,
         })

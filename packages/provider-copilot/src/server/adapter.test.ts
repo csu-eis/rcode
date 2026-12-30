@@ -30,6 +30,7 @@ import {
   CopilotSdk,
   copilotEnvironmentProvider,
   copilotInstanceEnvironment,
+  makeSharedCopilotRuntime,
   type CopilotMessageOptions,
 } from "./sdk.ts";
 
@@ -142,6 +143,73 @@ describe("copilotEnvironmentProvider", () => {
 
 describe("CopilotAdapter", () => {
   it.layer(COPILOT_TEST_LAYER)((it) => {
+    it.effect("shares one runtime across borrowers and replaces it only after exit", () =>
+      Effect.gen(function* () {
+        let opens = 0;
+        let closes = 0;
+        let exited = false;
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+            const { borrow } = yield* makeSharedCopilotRuntime({
+              binaryPath: "copilot",
+              environment: {},
+              cwd,
+            }).pipe(
+              Effect.provideService(CopilotSdk, {
+                open: () =>
+                  Effect.acquireRelease(
+                    Effect.sync(() => {
+                      opens++;
+                      return { ...new FakeCopilotRuntime().client, hasExited: () => exited };
+                    }),
+                    () =>
+                      Effect.sync(() => {
+                        closes++;
+                      }),
+                  ),
+              }),
+            );
+            const [a, b] = yield* Effect.all([Effect.scoped(borrow), Effect.scoped(borrow)], {
+              concurrency: 2,
+            });
+            assert.strictEqual(a, b);
+            assert.equal(opens, 1);
+            assert.equal(closes, 0);
+            exited = true;
+            const replacement = yield* Effect.scoped(borrow);
+            assert.notStrictEqual(replacement, a);
+            assert.equal(opens, 2);
+          }),
+        );
+        assert.equal(closes, 2);
+      }),
+    );
+
+    it("prefers an available Astra route without offering blocked models", () => {
+      const model = { name: "Astra", capabilities: {} };
+      const catalog = copilotProviderModels(
+        [
+          { ...model, id: "gpt-6.3-astra", policy: { state: "disabled" } },
+          { ...model, id: "gateway/gpt-6.3-astra" },
+          { ...model, id: "auto" },
+          {
+            ...model,
+            id: "unavailable",
+            issues: [{ code: "model_unavailable", message: "Unavailable" }],
+          },
+        ],
+        [],
+      );
+      assert.deepEqual(
+        catalog.map(({ slug, isDefault }) => [slug, !!isDefault]),
+        [
+          ["gateway/gpt-6.3-astra", true],
+          ["auto", false],
+        ],
+      );
+    });
+
     it.effect("runs chat turns on the configured daemon without a local CLI", () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -161,8 +229,9 @@ describe("CopilotAdapter", () => {
           Effect.provideService(CopilotSdk, {
             open: ({ daemon }) =>
               Effect.sync(() => {
-                assert.equal(daemon?.port, 43129);
-                assert.equal(daemon && Redacted.value(daemon.connectionToken), "test-token");
+                assert(daemon && "port" in daemon);
+                assert.equal(daemon.port, 43129);
+                assert.equal(Redacted.value(daemon.connectionToken), "test-token");
                 return runtime.client;
               }),
           }),
@@ -1041,6 +1110,32 @@ describe("CopilotAdapter", () => {
           yield* TestClock.adjust("1 minute");
           yield* thread.turn("/compact");
           assert.deepEqual(reading(), measured);
+        }),
+      ),
+    );
+
+    it.effect("answers Copilot session queries without sending any model prompts", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { copilot, harness, thread } = yield* open({});
+          for (const text of [
+            "/session",
+            "/session info",
+            "/session files",
+            "/session checkpoints",
+            "/session plan",
+            "/context",
+            "/usage",
+            "/cwd",
+          ]) {
+            const { turn, terminal } = yield* thread.turn(text);
+            assert.equal(terminal.status, "completed");
+            assert.equal(harness.assistantText(turn), `Output of ${text}`);
+          }
+          assert.isTrue(copilot.saved.has(copilot.session.sessionId));
+          yield* Effect.flip(thread.startTurn("/session rename not-allowed"));
+          assert.notInclude(copilot.session.calls, "send:immediate");
+          assert.notInclude(copilot.session.calls, "command:session:rename not-allowed");
         }),
       ),
     );

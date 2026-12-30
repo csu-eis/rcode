@@ -1259,6 +1259,13 @@ it.layer(
       const merge = ProviderRegistry.mergeProviderSnapshot;
 
       const failedOnce = merge(readyProvider, failedProvider);
+      const copilot = ProviderDriverKind.make("githubCopilot");
+      const disconnected = merge(
+        { ...readyProvider, driver: copilot },
+        { ...failedProvider, driver: copilot },
+      );
+      assert.deepStrictEqual(disconnected.models, []);
+      assert.isUndefined(disconnected.modelsRetained);
       assert.deepStrictEqual(failedOnce.models, [...readyProvider.models]);
       assert.strictEqual(failedOnce.modelsRetained, true);
       assert.strictEqual(merge(failedOnce, failedProvider).modelsRetained, true);

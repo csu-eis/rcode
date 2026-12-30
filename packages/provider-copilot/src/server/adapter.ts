@@ -78,6 +78,7 @@ import {
 } from "./requests.ts";
 import {
   acceptAssistedApproval,
+  COPILOT_INFO_COMMANDS,
   COPILOT_PROVIDER,
   copilotCall,
   copilotRetryReason,
@@ -530,6 +531,19 @@ function knownCommand(known: ReadonlyArray<string>, name: string): string | unde
 }
 
 const SUPPRESS_INIT = /^\s*\/init\s+suppress\s*$/iu;
+
+function infoCommand(text: string) {
+  const match = /^\s*\/(\S+)(?:\s+([\s\S]*))?$/u.exec(text);
+  if (!match) return undefined;
+  const name = match[1]?.toLowerCase();
+  const command = COPILOT_INFO_COMMANDS.find((item) => item.name === name);
+  if (!command) return undefined;
+  const input = match[2]?.trim().toLowerCase() ?? "";
+  const valid =
+    input === "" ||
+    (name === "session" && ["info", "files", "checkpoints", "plan"].includes(input));
+  return { name: command.name, input, valid };
+}
 
 const initSuppressCall = <A>(
   operation: "sessions.save" | "commands.invoke",
@@ -1952,7 +1966,23 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         Effect.sync(() => {
           lost = true;
           for (const pending of pendingRequests.values()) pending.request.cancel();
-        }),
+        }).pipe(
+          Effect.andThen(() =>
+            options.daemon && "borrow" in options.daemon
+              ? Effect.forEach(
+                  threads.values(),
+                  ({ session }) =>
+                    session === null
+                      ? Effect.void
+                      : copilotCall("disconnect", () => session.disconnect()).pipe(
+                          Effect.timeout("5 seconds"),
+                          Effect.ignore,
+                        ),
+                  { discard: true, concurrency: 4 },
+                )
+              : Effect.void,
+          ),
+        ),
       );
 
       let listedModels: ReadonlyArray<CopilotModel> = [];
@@ -2728,6 +2758,15 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           !compacting && message.createdBy === "agent" && message.creationSource === "provider";
         const suppressInit =
           !adopts && !compacting && !turnInput.resume && SUPPRESS_INIT.test(message.text);
+        const info =
+          adopts || compacting || turnInput.resume
+            ? undefined
+            : infoCommand(message.text.slice(turnInput.inlineContextLength ?? 0));
+        if (info && (!info.valid || message.attachments.length > 0)) {
+          return yield* protocolError(
+            "Use /session [info|files|checkpoints|plan], /context, /usage or /cwd without attachments.",
+          );
+        }
         if (suppressInit && message.attachments.length > 0) {
           return yield* new CopilotSdkError({
             operation: "commands.invoke",
@@ -2737,7 +2776,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         const session = yield* load(state, turnInput.modelSelection, turnInput.runtimePolicy);
         yield* applySettings(state, session, turnInput.modelSelection, turnInput.runtimePolicy);
         const prompt =
-          adopts || compacting || suppressInit
+          adopts || compacting || suppressInit || info
             ? undefined
             : yield* resolveMessage(
                 session,
@@ -2798,9 +2837,17 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           yield* initSuppressCall("sessions.save", () => client.saveSession(state.nativeId));
           state.needsSave = false;
         }
-        const reply = suppressInit
-          ? yield* initSuppressCall("commands.invoke", () => session.suppressInitSuggestion())
-          : undefined;
+        if (info && state.needsSave) {
+          yield* copilotCall("sessions.save", () => client.saveSession(state.nativeId));
+          state.needsSave = false;
+        }
+        const reply = info
+          ? yield* copilotCall("commands.invoke", () =>
+              session.commandText(info.name, info.input),
+            ).pipe(Effect.timeout(OPEN_TIMEOUT))
+          : suppressInit
+            ? yield* initSuppressCall("commands.invoke", () => session.suppressInitSuggestion())
+            : undefined;
         state.turn = turn;
         if (prompt !== undefined) {
           yield* copilotCall("session.send", () =>
@@ -3086,6 +3133,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                   turn.compacting ||
                   // Declined, it runs as a turn of its own once this one ends.
                   compactInstructions(steer.message) !== undefined ||
+                  infoCommand(steer.message.text) !== undefined ||
                   SUPPRESS_INIT.test(steer.message.text)
                 ) {
                   return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
