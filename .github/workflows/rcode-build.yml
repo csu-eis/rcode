@@ -104,7 +104,7 @@ jobs:
           test -s client/.vite/manifest.json
           for binary in t3 resource-monitor/darwin-arm64/t3-resource-monitor; do
             test -x "$binary"
-            xcrun lipo -verify_arch arm64 "$binary"
+            xcrun lipo "$binary" -verify_arch arm64
             codesign --verify --strict "$binary"
           done
       - name: Smoke-test on Apple Silicon
@@ -234,7 +234,7 @@ jobs:
           test -s "$app/main.jsbundle"
           plutil -lint "$app/Info.plist"
           test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = "$T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID"
-          xcrun lipo -verify_arch arm64 "$app/T3CodePreview"
+          xcrun lipo "$app/T3CodePreview" -verify_arch arm64
           mkdir -p Payload
           mv "$app" Payload/
           ditto -c -k --norsrc --keepParent Payload RCode-unsigned.ipa
