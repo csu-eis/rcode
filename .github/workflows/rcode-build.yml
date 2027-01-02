@@ -22,7 +22,8 @@ jobs:
       T3CODE_MOBILE_UPDATES_ENABLED: "0"
       EXPO_NO_TELEMETRY: "1"
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -58,13 +59,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /*
-            !/.repos/
+      - *checkout
       - uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
@@ -100,5 +95,95 @@ jobs:
         with:
           name: rcode-macos-arm64-desktop
           path: release-desktop/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  linux:
+    name: Linux ${{ matrix.arch }} CLI
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
+      - name: Build native CLI and web client
+        run: |
+          test "$(node -p 'process.arch')" = "$ARCH"
+          if ! command -v patchelf || ! dpkg -s libatomic1 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y patchelf libatomic1
+          fi
+          APP_VERSION="$(node -p "require('./apps/server/package.json').version")"
+          export APP_VERSION
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml
+          monitor="$RUNNER_TEMP/cli-resource-monitor"
+          mkdir -p "$monitor/linux-$ARCH"
+          cp native/resource-monitor/target/release/t3-resource-monitor "$monitor/linux-$ARCH/"
+          vp run --filter t3 build
+          node apps/server/scripts/cli.ts build-exe --verbose
+          node scripts/build-cli-archive.ts --platform linux --arch "$ARCH" --version "$APP_VERSION" \
+            --resource-monitor-dir "$monitor" --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive release-cli/*.tar.gz --expect-version "$APP_VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rcode-linux-${{ matrix.arch }}-cli
+          path: release-cli/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  ios:
+    name: iOS unsigned preview IPA
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      APP_VARIANT: preview
+      T3CODE_MOBILE_UPDATES_ENABLED: "0"
+      EXPO_NO_TELEMETRY: "1"
+      # Keep the preview re-signable without upstream app groups or extensions.
+      T3CODE_IOS_PERSONAL_TEAM: "1"
+      T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: io.github.csu-eis.rcode.preview
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/mobile...
+      - name: Build unsigned device app
+        working-directory: apps/mobile
+        env:
+          NODE_ENV: production
+        run: |
+          xcodebuild -version
+          node_modules/.bin/expo prebuild --platform ios --no-install
+          cd ios
+          pod install
+          xcodebuild -quiet -workspace T3CodePreview.xcworkspace -scheme T3CodePreview \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO build
+      - name: Package and verify unsigned IPA
+        run: |
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/T3CodePreview.app"
+          test -s "$app/main.jsbundle"
+          plutil -lint "$app/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = "$T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID"
+          xcrun lipo -verify_arch arm64 "$app/T3CodePreview"
+          mkdir -p Payload
+          mv "$app" Payload/
+          ditto -c -k --norsrc --keepParent Payload RCode-unsigned.ipa
+          unzip -tq RCode-unsigned.ipa
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rcode-ios-unsigned-ipa
+          path: RCode-unsigned.ipa
           if-no-files-found: error
           compression-level: 0
