@@ -20,6 +20,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HttpClient from "effect/http/HttpClient";
@@ -31,6 +32,8 @@ import {
 } from "@t3tools/shared/cliRelease";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { hasProviderWork } from "../background/KeepAwake.ts";
+import { TerminalManager } from "../terminal/Manager.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { resolveMirrorVersion, resolveNewestVersion } from "../cli/update.ts";
 import * as ServerConfig from "../config.ts";
@@ -168,7 +171,9 @@ export function trackSwitchBlockReason(input: {
     : null;
 }
 
-export const make = Effect.fn("cloud.server_self_update.make")(function* () {
+export const make = Effect.fn("cloud.server_self_update.make")(function* (
+  canRestart?: Effect.Effect<boolean>,
+) {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const desktopAppUpdate = yield* DesktopAppUpdate.DesktopAppUpdate;
   const policy = yield* ManagedPolicy.ManagedPolicy;
@@ -206,9 +211,16 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       databaseMigration: () => databaseMigrationHead(serverConfig.dbPath),
     });
 
-  const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
+  const update: (
+    ...args: [...Parameters<ServerSelfUpdate["Service"]["update"]>, automatic?: boolean]
+  ) => ReturnType<ServerSelfUpdate["Service"]["update"]> = Effect.fn(
     "cloud.server_self_update.update",
-  )(function* (input, reportProgress = () => Effect.void, onHandoffAccepted = () => Effect.void) {
+  )(function* (
+    input,
+    reportProgress = () => Effect.void,
+    onHandoffAccepted = () => Effect.void,
+    automatic = false,
+  ) {
     const policyRefusal = managedUpdateRefusal(
       policy.document,
       capability === "boot-service" ? cliReleaseChannelOf(input.targetVersion.trim()) : undefined,
@@ -295,6 +307,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         }),
       );
 
+      // A turn or terminal may have started while the release was downloading.
+      if (automatic && canRestart && !(yield* canRestart)) {
+        yield* Ref.set(installing, false);
+        return { targetVersion, method: "boot-service" as const };
+      }
       if (stageOnly) {
         return { targetVersion, method: "boot-service" as const };
       }
@@ -337,6 +354,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     channel !== "preview" &&
     managedUpdateRefusal(policy.document, channel) === undefined
   ) {
+    const automatic =
+      canRestart !== undefined &&
+      !releaseBaseUrl &&
+      channel === "stable" &&
+      (yield* Config.Boolean("RCODE_AUTO_UPDATE").pipe(Config.withDefault(true)));
     let staged: string | undefined;
     // A refused runtime is deleted, so staging it again would download it every hour.
     let refused: string | undefined;
@@ -355,7 +377,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       ),
     );
     const stageLatest = Effect.fn("cloud.server_self_update.stage_latest")(function* () {
-      if ((yield* readAlwaysOn(secrets)) !== true) return;
+      if (!automatic && (yield* readAlwaysOn(secrets)) !== true) return;
       if (yield* Ref.get(installing)) return;
       const targetVersion = yield* mirror === undefined
         ? resolveNewestVersion(channel)
@@ -363,10 +385,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
       if (
         !isExactServiceVersion(targetVersion) ||
         targetVersion === refused ||
-        compareExactServiceVersions(targetVersion, staged ?? packageJson.version) <= 0
+        compareExactServiceVersions(targetVersion, packageJson.version) <= 0
       )
         return;
-      yield* update({ targetVersion, stageOnly: true }).pipe(
+      if (staged === targetVersion && (!automatic || !(yield* canRestart))) return;
+      yield* update({ targetVersion, stageOnly: !automatic }, undefined, undefined, automatic).pipe(
         Effect.tapError((error) =>
           Effect.gen(function* () {
             if (!isPreflightBlocked(error.cause)) return;
@@ -379,11 +402,10 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
         ),
       );
       staged = targetVersion;
+      if (yield* Ref.get(installing)) return;
       yield* Effect.logInfo("Server update ready to install.", { targetVersion });
       // A long-running nightly service can see many releases between restarts.
-      if (!(yield* Ref.get(installing))) {
-        yield* pruneRuntimes({ baseDir: serverConfig.baseDir, managed: true, staged });
-      }
+      yield* pruneRuntimes({ baseDir: serverConfig.baseDir, managed: true, staged });
     });
     yield* forkParked(
       stageLatest().pipe(
@@ -406,9 +428,24 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   });
 });
 
-export const layer = Layer.effect(ServerSelfUpdate, make()).pipe(
-  Layer.provide(ProcessRunner.layer),
-);
+export const layer = Layer.effect(
+  ServerSelfUpdate,
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const terminals = yield* TerminalManager;
+    return yield* make(
+      Effect.gen(function* () {
+        if (yield* hasProviderWork) return false;
+        return !(yield* terminals.listMetadata).some(
+          (term) => term.status === "running" || term.status === "starting",
+        );
+      }).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.orElseSucceed(() => false),
+      ),
+    );
+  }),
+).pipe(Layer.provide(ProcessRunner.layer));
 
 // The update outlives client sockets; progress offers to a closed queue are ignored.
 export const updateProgressStream = (

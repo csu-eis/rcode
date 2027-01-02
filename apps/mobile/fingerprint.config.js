@@ -5,7 +5,8 @@ const path = require("node:path");
 // Include the major version, which Expo ignores, to prevent OTAs reaching older store binaries.
 const appConfig = fs.readFileSync(path.join(__dirname, "app.config.ts"), "utf8");
 const version =
-  process.env.T3CODE_MOBILE_VERSION ??
+  // Calendar releases change every day without changing the native runtime.
+  (process.env.RCODE_ANDROID_VERSION_CODE ? undefined : process.env.T3CODE_MOBILE_VERSION) ??
   appConfig.match(/^ {2}version: repoEnv\.T3CODE_MOBILE_VERSION \?\? "([^"]+)"/m)?.[1];
 const majorVersion = version?.match(/^(\d+)\./)?.[1];
 if (!majorVersion) {

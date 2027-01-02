@@ -34,6 +34,7 @@ import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
 
 interface HarnessOptions {
+  readonly canRestart?: Effect.Effect<boolean>;
   readonly mode?: "web" | "desktop";
   readonly managed?: boolean;
   readonly launcherProtocol?: 3 | typeof SERVICE_LAUNCHER_PROTOCOL;
@@ -187,7 +188,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
   );
   yield* secrets.set("environment-uptime", alwaysOnHistory);
   const refusedUpdates = yield* SubscriptionRef.make<ReadonlyArray<ServerUpdateRefusal>>([]);
-  const selfUpdate = yield* ServerSelfUpdate.make().pipe(
+  const selfUpdate = yield* ServerSelfUpdate.make(options.canRestart).pipe(
     Effect.provideService(ServerSelfUpdate.RefusedUpdates, refusedUpdates),
     Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
     Effect.provideService(ProcessRunner.ProcessRunner, runner),
@@ -434,6 +435,38 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         expect(transfers).toEqual(["download"]);
         expect(order).toEqual(["extract", "preflight", "preflight", "accept"]);
       }),
+  );
+
+  it.effect("stages the RCode release while busy and hands it off when idle", () =>
+    Effect.gen(function* () {
+      const attempted = yield* Deferred.make<void>();
+      const accepted = yield* Deferred.make<string>();
+      let busy = true;
+      const urls: string[] = [];
+      yield* makeHarness({
+        canRestart: Deferred.succeed(attempted, undefined).pipe(Effect.map(() => !busy)),
+        requestUpdate: ({ targetVersion }) =>
+          Deferred.succeed(accepted, targetVersion).pipe(Effect.as("id")),
+        httpClient: releaseHttpClient([], urls).pipe(
+          HttpClient.transform((response, request) =>
+            request.url.startsWith("https://api.github.com/repos/csu-eis/rcode/releases?")
+              ? Effect.succeed(
+                  HttpClientResponse.fromWeb(request, Response.json([{ tag_name: "v1.1.0" }])),
+                )
+              : response,
+          ),
+        ),
+      });
+      yield* TestClock.adjust("1 minute");
+      yield* Deferred.await(attempted);
+      expect(yield* Deferred.isDone(accepted)).toBe(false);
+      expect(urls).toContain(
+        "https://github.com/csu-eis/rcode/releases/download/v1.1.0/SHA256SUMS",
+      );
+      busy = false;
+      yield* TestClock.adjust("1 hour");
+      expect(yield* Deferred.await(accepted)).toBe("1.1.0");
+    }),
   );
 
   const stagingFrom = (latest: () => string) => ({

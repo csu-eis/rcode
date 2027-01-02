@@ -3,6 +3,7 @@ name: RCode builds
 on:
   push:
     branches: [main]
+    tags: ["v[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].[0-9]+.[0-9]+"]
   workflow_dispatch:
     inputs:
       macos_cli_only:
@@ -32,7 +33,7 @@ jobs:
     timeout-minutes: 90
     env:
       APP_VARIANT: preview
-      T3CODE_MOBILE_UPDATES_ENABLED: "0"
+      T3CODE_MOBILE_UPDATES_ENABLED: "1"
       EXPO_NO_TELEMETRY: "1"
     steps:
       - &checkout
@@ -50,6 +51,10 @@ jobs:
       - uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=@t3tools/mobile...
+      - &release-version
+        name: Read calendar release version
+        if: github.ref_type == 'tag'
+        run: node .github/scripts/rcode-version.cjs
       - name: Build standalone preview APK
         working-directory: apps/mobile
         env:
@@ -59,13 +64,32 @@ jobs:
           cd android
           ./gradlew :app:assembleRelease --no-daemon --max-workers=2
           apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
-          "$apksigner" verify app/build/outputs/apk/release/app-release.apk
+          apk=app/build/outputs/apk/release/app-release.apk
+          "$apksigner" verify "$apk"
+          unzip -p "$apk" assets/fingerprint | grep -E '^[[:xdigit:]]{32,128}$'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rcode-android-apk
           path: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           compression-level: 0
+
+      - name: Export matching Android update
+        if: github.ref_type == 'tag'
+        working-directory: apps/mobile
+        env:
+          NODE_ENV: production
+        run: |
+          runtime="$(unzip -p android/app/build/outputs/apk/release/app-release.apk assets/fingerprint)"
+          node_modules/.bin/expo config --type public --json > "$RUNNER_TEMP/public.json"
+          node_modules/.bin/expo export --platform android --max-workers 2 --output-dir "$RUNNER_TEMP/export"
+          node ../../.github/scripts/rcode-android-update.cjs "$RUNNER_TEMP/export" "$RUNNER_TEMP/ota" "$runtime" "$GITHUB_REF_NAME" "$RUNNER_TEMP/public.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: rcode-android-ota
+          path: ${{ runner.temp }}/ota/
+          if-no-files-found: error
 
   macos-cli:
     name: macOS ARM64 CLI
@@ -76,9 +100,10 @@ jobs:
       - uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
+      - *release-version
       - name: Build server and web client
         run: |
-          APP_VERSION="$(node -p "require('./apps/server/package.json').version")"
+          APP_VERSION="${APP_VERSION:-$(node -p "require('./apps/server/package.json').version")}"
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           export APP_VERSION
           vp run --filter t3 build
@@ -120,7 +145,7 @@ jobs:
   macos:
     name: macOS ARM64 desktop
     needs: macos-cli
-    if: ${{ !cancelled() && !inputs.macos_cli_only }}
+    if: ${{ !cancelled() && !inputs.macos_cli_only && github.ref_type != 'tag' }}
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -174,6 +199,7 @@ jobs:
       - uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
+      - *release-version
       - name: Build native CLI and web client
         run: |
           test "$(node -p 'process.arch')" = "$ARCH"
@@ -181,7 +207,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y patchelf libatomic1
           fi
-          APP_VERSION="$(node -p "require('./apps/server/package.json').version")"
+          APP_VERSION="${APP_VERSION:-$(node -p "require('./apps/server/package.json').version")}"
           export APP_VERSION
           cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml
           monitor="$RUNNER_TEMP/cli-resource-monitor"
@@ -199,8 +225,42 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  ios:
+  windows:
     if: ${{ !inputs.macos_cli_only }}
+    name: Windows x64 CLI
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.longpaths true
+      - *checkout
+      - uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
+      - *release-version
+      - name: Build and smoke-test Windows CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.arch')" = x64
+          APP_VERSION="${APP_VERSION:-$(node -p "require('./apps/server/package.json').version")}"
+          export APP_VERSION
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml
+          mkdir -p cli-resource-monitor/win32-x64
+          cp native/resource-monitor/target/release/t3-resource-monitor.exe cli-resource-monitor/win32-x64/
+          vp run --filter t3 build
+          node apps/server/scripts/cli.ts build-exe --verbose
+          node scripts/build-cli-archive.ts --platform win --arch x64 --version "$APP_VERSION" \
+            --resource-monitor-dir cli-resource-monitor --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive release-cli/*.zip --expect-version "$APP_VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rcode-windows-x64-cli
+          path: release-cli/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  ios:
+    if: ${{ !inputs.macos_cli_only && github.ref_type != 'tag' }}
     name: iOS unsigned preview IPA
     runs-on: macos-26
     timeout-minutes: 120
@@ -245,3 +305,46 @@ jobs:
           path: RCode-unsigned.ipa
           if-no-files-found: error
           compression-level: 0
+
+  release:
+    name: Publish RCode CLI and Android updates
+    if: github.repository == 'csu-eis/rcode' && github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [android, linux, macos-cli, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: rcode-stable-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rcode-*
+          path: release
+          merge-multiple: true
+      - name: Verify complete release and publish
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          for target in darwin-arm64 linux-arm64 linux-x64; do
+            test -s "t3-$version-$target.tar.gz"
+          done
+          test -s "t3-$version-win32-x64.zip"
+          test -s android-*.json
+          test -s android-*.bundle
+          test -s app-release.apk
+          mv app-release.apk "RCode-$version.apk"
+          sha256sum ./*.tar.gz ./*.zip ./*.apk ./android-* | sed 's|  ./|  |' > SHA256SUMS
+          sha256sum --check --quiet SHA256SUMS
+          latest="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if [[ -n "$latest" && "$(printf '%s\n' "$latest" "$GITHUB_REF_NAME" | sort -V | tail -1)" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::A newer RCode version is already published"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "RCode $version" --generate-notes ./*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

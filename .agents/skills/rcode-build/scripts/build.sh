@@ -17,7 +17,7 @@ mkdir -p "$out"
 case "${1:-android}" in
   android)
     : "${ANDROID_HOME:?Set ANDROID_HOME}" "${JAVA_HOME:?Set JAVA_HOME}"
-    export APP_VARIANT=preview T3CODE_MOBILE_UPDATES_ENABLED=0 EXPO_NO_TELEMETRY=1
+    export APP_VARIANT=preview T3CODE_MOBILE_UPDATES_ENABLED=1 EXPO_NO_TELEMETRY=1
     export EXPO_NO_GIT_STATUS=1 NODE_ENV=production
     cd apps/mobile
     timeout -k 10 300 node_modules/.bin/expo prebuild --platform android --no-install

@@ -1,8 +1,17 @@
-# Updating T3 Code
+# Updating RCode
+
+## RCode releases
+
+Download the first RCode build from [GitHub Releases](https://github.com/csu-eis/rcode/releases). Earlier APKs with updates disabled and CLI builds pointed at T3 Code need a one-time manual upgrade.
+
+- **Android** checks for compatible JavaScript and asset updates at launch and after a long stay in the background. Install the new APK when native code changes.
+- **CLI** runs `t3 update` on demand. An installed stable background service checks after one minute and then hourly. It stages a verified update and hands it to the launcher when there are no active agent runs or open terminals. Set `RCODE_AUTO_UPDATE=false` in the service environment to prevent automatic restarts. Managed update policies and custom mirrors take precedence.
+
+## Updating connected environments
 
 On web or desktop hover over **Update** in the sidebar to preview affected apps, servers and providers. Check active threads before confirming. Choose **Later** to postpone desktop restart.
 
-Use **Settings → Environments** for a single server or **Settings → Providers → Update** for one agent. Running chats keep their CLI until the session ends. On mobile use **Update all** in either section and the app store for the app itself.
+Use **Settings → Environments** for a single server or **Settings → Providers → Update** for one agent. Running chats keep their CLI until the session ends. On mobile use **Update all** in either section to update connected servers or providers.
 
 ## Switch between Stable and Nightly
 
